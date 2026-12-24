@@ -1498,7 +1498,11 @@ export class HttpProxyHandler {
             state.halfOpenProbe = false;
         }
         this.circuits.set(key, state);
-        if (this.circuits.size > MAX_CIRCUITS) this.circuits.delete(this.circuits.keys().next().value!);
+        if (this.circuits.size > MAX_CIRCUITS) {
+            // Only a source breaker may be forgotten ("node|source"); a node's own stays.
+            const oldest = Array.from(this.circuits.keys()).find((candidate) => candidate.includes("|"));
+            if (oldest) this.circuits.delete(oldest);
+        }
     }
 
     private circuitSnapshot(): Record<string, { failures: number; openForMs: number }> {

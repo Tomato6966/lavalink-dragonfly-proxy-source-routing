@@ -72,7 +72,7 @@ function setup(node: (identifier: string) => Response, bridge = false) {
     const fiveTimes = async (prefix: string) => {
         for (let i = 0; i < 5; i++) await load(`${prefix}${i}`);
     };
-    return { load, fiveTimes, asked };
+    return { load, fiveTimes, asked, handler };
 }
 
 const LINK = "https://www.deezer.com/track/1";
@@ -127,5 +127,16 @@ describe("circuit breaker", () => {
         asked.length = 0;
         await load("dzsearch:song");
         expect(asked).toEqual([]);
+    });
+
+    it("never forgets a node's own breaker to make room for source breakers", async () => {
+        const { load, fiveTimes, handler } = setup((id) => (id.startsWith("x") ? timeout() : refused()));
+        await fiveTimes("scsearch:q");
+        const circuits = (handler as any).circuits as Map<string, unknown>;
+        const node = { id: "default", url: "http://127.0.0.1:1" };
+        for (let i = 0; i < 300; i++) (handler as any).recordOutcome(node, `x${i}:q`, "timeout");
+        expect(circuits.size).toBeLessThanOrEqual(200);
+        expect(circuits.has("default")).toBe(true);
+        expect(await load(LINK)).toBe(502);
     });
 });
