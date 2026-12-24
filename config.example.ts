@@ -47,10 +47,11 @@ const fallbackRules: PostRequestOnFailRule[] = [
         routeToNode: "default",
         timeoutMs: Number(process.env.SPOTIFY_METADATA_TIMEOUT_MS || 1800),
     },
-    // 4. If YouTube direct link fails (e.g. 403 or signature decipher failure), retry via ytsearch title
+    // 4. If a YouTube video link fails (e.g. 403 or signature decipher failure), retry via ytsearch title.
+    //    Video links only: a playlist address has no title to search for.
     {
         name: "youtubeDirectLinkFailToSearch",
-        match: "^https?://(www\\.|music\\.)?(youtube\\.com|youtu\\.be)/",
+        match: "^https?://((www|music|m)\\.)?(youtube\\.com/(watch\\?|shorts/|embed/)|youtu\\.be/)",
         onErrors: ["*"],
         targetPrefix: "ytsearch:",
         routeToNode: "default",
@@ -302,7 +303,7 @@ export const config: LavalinkProxyConfig = {
 
         // Pre-request rewrite and normalization rules applied before querying any backend
         preRequest: [
-            // Strip tracking query parameters (si, utm_*, fbclid) from URLs to prevent duplicate cache entries
+            // Strip tracking parameters (utm_*, fbclid; si/pp on YouTube, si on Spotify) to prevent duplicate cache entries
             {
                 name: "cleanTracking",
                 transformerName: "cleanUrlTracking",
@@ -329,12 +330,6 @@ export const config: LavalinkProxyConfig = {
                           rewritePrefix: "ytmsearch:",
                       },
                   ]),
-            // Convert raw YouTube URLs into accurate title-based search using official YouTube oEmbed metadata
-            {
-                name: "youtubeUrlToTitleSearch",
-                match: "^https?://(www\\.|music\\.)?(youtube\\.com|youtu\\.be)/",
-                transformerName: "youtubeUrlToTitleSearch",
-            },
         ],
 
         // Post-request fallback rules executed on failure (defined above)
