@@ -88,7 +88,8 @@ Located in `src/routing/index.ts`:
 
 ### 4. Circuit Breakers
 Tracks failure counts per upstream node:
-- Trips open after `failureThreshold` consecutive errors (default: 5).
+- Trips open after `failureThreshold` consecutive connection errors or 5xx answers (default: 5); 4xx answers do not count.
+- Timeouts are counted per source (search prefix or link host), so one slow source does not block the others.
 - Rejects requests during `circuitBreakerResetMs` (default: 15s) with HTTP 503 instead of hanging on timeouts.
 - Automatically executes half-open probes to recover healthy nodes.
 
