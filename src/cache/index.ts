@@ -67,11 +67,17 @@ export function normalizeSearchQuery(raw: string): { prefix: string; cleanQuery:
         text = text.slice(match[1].length);
     }
 
-    const cleanQuery = text
-        .toLocaleLowerCase("en-US")
-        .replace(/[^\p{L}\p{N}\s]/gu, "")
-        .replace(/\s+/g, " ")
-        .trim();
+    // Only punctuation that does not change what is searched for is dropped: separators between words and
+    // sentence punctuation around them. Symbols, inner punctuation and combining marks stay.
+    const words = text.toLocaleLowerCase("en-US").split(/\s+/).filter(Boolean);
+    const spoken = words.filter((word) => !/^[-–—|,.:;&]+$/.test(word));
+    const cleanQuery = (spoken.length ? spoken : words)
+        .map((word) =>
+            /[\p{L}\p{N}]/u.test(word)
+                ? word.replace(/^["'“”‘’([{¿¡]+|["'“”‘’)\]}.,;:!?]+$/g, "")
+                : word
+        )
+        .join(" ");
     return { prefix, cleanQuery };
 }
 
