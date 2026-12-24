@@ -221,6 +221,9 @@ export const config: LavalinkProxyConfig = {
         // Socket command timeout in milliseconds for Dragonfly read/write operations (default: 750ms)
         commandTimeoutMs: Number(process.env.DRAGONFLY_COMMAND_TIMEOUT_MS || 750),
 
+        // Longest a request waits for a cache read before asking the node instead (default: 200ms)
+        readTimeoutMs: Number(process.env.DRAGONFLY_READ_TIMEOUT_MS || 200),
+
         // Maximum entries stored in hot in-process L1 memory cache (default: 1,000)
         memoryMaxEntries: Number(process.env.MEMORY_CACHE_MAX_ENTRIES || 1000),
 

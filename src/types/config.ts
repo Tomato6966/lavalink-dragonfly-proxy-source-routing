@@ -101,6 +101,8 @@ export interface DragonflyCacheConfig {
     lyricsTtlSeconds: number;
     maxCachedEntries: number; // Maximum number of entries tracked in cache (0 = unlimited)
     commandTimeoutMs?: number;
+    /** Longest a request waits for a cache read (default 200). */
+    readTimeoutMs?: number;
     memoryMaxEntries?: number;
     memoryMaxBytes?: number;
     memoryTtlSeconds?: number;
