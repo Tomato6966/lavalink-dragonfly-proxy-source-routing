@@ -25,6 +25,11 @@ interface CircuitState {
     halfOpenProbe: boolean;
 }
 
+/** Source breakers are keyed by what a caller sends, so their number is bounded. */
+const MAX_CIRCUITS = 200;
+
+class ResponseTooLargeError extends Error {}
+
 interface RuntimeStats {
     coalescedRequests: number;
     rejectedRequests: number;
@@ -957,6 +962,10 @@ export class HttpProxyHandler {
             const bridgeStart = performance.now();
             const bridgeTarget = this.nodePool.getDefaultNode();
             const bridge = await resolveYtmToDeezerBridge(rawIdentifier, async (id) => {
+                if (!this.canAttempt(bridgeTarget, id)) {
+                    this.runtimeStats.circuitBreakerRejects++;
+                    return null;
+                }
                 const up = await this.loadFromUpstream(req, url, bridgeTarget, id);
                 return up.data;
             });
@@ -1083,7 +1092,7 @@ export class HttpProxyHandler {
                     rawIdentifier,
                     attempt,
                 });
-            } else if (!this.canAttempt(targetNode)) {
+            } else if (!this.canAttempt(targetNode, currentIdentifier)) {
                 failure = {
                     originalIdentifier: rawIdentifier,
                     message: `Circuit breaker open for ${targetNode.id}`,
@@ -1341,12 +1350,11 @@ export class HttpProxyHandler {
                 invalidPayload = true;
             }
 
-            if (invalidPayload || response.status >= 500 || response.status === 408 || response.status === 429) {
-                this.recordNodeFailure(targetNode);
-                this.runtimeStats.upstreamFailures++;
-            } else {
-                this.recordNodeSuccess(targetNode);
-            }
+            // An unreadable answer to a good status is the node's fault; a 4xx is about the request.
+            const nodeFailed = response.status >= 500 || (invalidPayload && response.ok);
+            const slow = response.status === 408;
+            this.recordOutcome(targetNode, identifier, nodeFailed ? "node" : slow ? "timeout" : "ok");
+            if (invalidPayload || nodeFailed || slow || response.status === 429) this.runtimeStats.upstreamFailures++;
 
             const message = invalidPayload
                 ? `Invalid Lavalink load result from ${targetNode.id}`
@@ -1366,9 +1374,10 @@ export class HttpProxyHandler {
                 },
             };
         } catch (error) {
-            this.recordNodeFailure(targetNode);
             this.runtimeStats.upstreamFailures++;
             const isTimeout = error instanceof DOMException && error.name === "TimeoutError";
+            const outcome = isTimeout ? "timeout" : error instanceof ResponseTooLargeError ? "ok" : "node";
+            this.recordOutcome(targetNode, identifier, outcome);
             if (isTimeout) this.runtimeStats.upstreamTimeouts++;
             const message = `${isTimeout ? "Timeout" : "Connection failure"} to ${targetNode.id}: ${error instanceof Error ? error.message : error}`;
             return {
@@ -1386,7 +1395,7 @@ export class HttpProxyHandler {
 
     private async readBoundedText(response: Response, maxBytes: number): Promise<string> {
         const declaredLength = Number(response.headers.get("content-length") || 0);
-        if (declaredLength > maxBytes) throw new Error(`upstream response exceeds ${maxBytes} bytes`);
+        if (declaredLength > maxBytes) throw new ResponseTooLargeError(`upstream response exceeds ${maxBytes} bytes`);
         if (!response.body) return "";
 
         const reader = response.body.getReader();
@@ -1399,7 +1408,7 @@ export class HttpProxyHandler {
             total += value.byteLength;
             if (total > maxBytes) {
                 await reader.cancel("response too large");
-                throw new Error(`upstream response exceeds ${maxBytes} bytes`);
+                throw new ResponseTooLargeError(`upstream response exceeds ${maxBytes} bytes`);
             }
             text += decoder.decode(value, { stream: true });
         }
@@ -1437,21 +1446,50 @@ export class HttpProxyHandler {
         return node.id || node.url;
     }
 
-    private canAttempt(node: UpstreamNodeConfig): boolean {
-        const state = this.circuits.get(this.circuitKey(node));
-        if (!state || state.openUntil === 0) return true;
-        if (state.openUntil > Date.now()) return false;
-        if (state.halfOpenProbe) return false;
-        state.halfOpenProbe = true;
+    /** What a timeout is counted against: the search prefix or the link's host. */
+    private sourceCircuitKey(node: UpstreamNodeConfig, identifier: string): string {
+        let source = identifier.match(/^([a-z0-9_-]+):/i)?.[1]?.toLowerCase() ?? "other";
+        if (source === "http" || source === "https") {
+            try {
+                source = new URL(identifier).hostname;
+            } catch {
+                source = "other";
+            }
+        }
+        return `${this.circuitKey(node)}|${source}`;
+    }
+
+    private canAttempt(node: UpstreamNodeConfig, identifier: string): boolean {
+        const states = [this.circuitKey(node), this.sourceCircuitKey(node, identifier)]
+            .map((key) => this.circuits.get(key))
+            .filter((state): state is CircuitState => Boolean(state && state.openUntil !== 0));
+        if (states.some((state) => state.openUntil > Date.now() || state.halfOpenProbe)) return false;
+        for (const state of states) state.halfOpenProbe = true;
         return true;
     }
 
-    private recordNodeSuccess(node: UpstreamNodeConfig): void {
-        this.circuits.set(this.circuitKey(node), { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false });
+    /**
+     * "ok": the node answered, whatever it thought of the identifier. "node": no connection or a server
+     * error. "timeout": this source was too slow, which says nothing about the node's other sources.
+     */
+    private recordOutcome(node: UpstreamNodeConfig, identifier: string, outcome: "ok" | "node" | "timeout"): void {
+        const nodeKey = this.circuitKey(node);
+        const sourceKey = this.sourceCircuitKey(node, identifier);
+        if (outcome === "ok") {
+            this.circuits.set(nodeKey, { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false });
+            this.circuits.delete(sourceKey);
+        } else if (outcome === "node") {
+            this.recordCircuitFailure(node, nodeKey);
+            const source = this.circuits.get(sourceKey);
+            if (source) source.halfOpenProbe = false;
+        } else {
+            this.recordCircuitFailure(node, sourceKey);
+            // A node probe that times out has failed too; left pending it would block the node for good.
+            if (this.circuits.get(nodeKey)?.halfOpenProbe) this.recordCircuitFailure(node, nodeKey);
+        }
     }
 
-    private recordNodeFailure(node: UpstreamNodeConfig): void {
-        const key = this.circuitKey(node);
+    private recordCircuitFailure(node: UpstreamNodeConfig, key: string): void {
         const state = this.circuits.get(key) ?? { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false };
         state.consecutiveFailures++;
         const threshold = node.failureThreshold ?? 5;
@@ -1460,6 +1498,7 @@ export class HttpProxyHandler {
             state.halfOpenProbe = false;
         }
         this.circuits.set(key, state);
+        if (this.circuits.size > MAX_CIRCUITS) this.circuits.delete(this.circuits.keys().next().value!);
     }
 
     private circuitSnapshot(): Record<string, { failures: number; openForMs: number }> {
