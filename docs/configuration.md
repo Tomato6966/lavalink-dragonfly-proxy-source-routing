@@ -36,6 +36,7 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `DRAGONFLY_PASSWORD` | `<passwort>` | Dragonfly authentication password |
 | `DRAGONFLY_KEY_PREFIX` | `mivator:lavalink` | Redis key namespace prefix |
 | `DRAGONFLY_COMMAND_TIMEOUT_MS`| `750` | Maximum Redis command execution time (ms) |
+| `DRAGONFLY_READ_TIMEOUT_MS` | `200` | Longest a request waits for a cache read; writes are not waited for |
 | `CACHE_TTL_JITTER` | `0.05` | Random jitter percentage to prevent thundering herd |
 | `FUZZY_SEARCH_ENABLED` | `false` | Enables Levenshtein fuzzy query matching |
 | `FUZZY_SEARCH_THRESHOLD` | `0.9` | Similarity threshold for fuzzy hits (0.8 - 1.0) |
