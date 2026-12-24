@@ -6,6 +6,7 @@ import { buildEmptyResult, buildErrorResult } from "../builders";
 import { isLavalinkLoadResult, isPlayableLoadResult } from "../validation/lavalink";
 import { optimizeSearchOrder } from "../transformers";
 import { resolveYtmToDeezerBridge, applySourceMasking, extractRequestedSource } from "../resolvers";
+import { SourceStats, sourceOf } from "./sourceStats";
 
 function formatTimestamp(): string {
     const date = new Date();
@@ -48,6 +49,7 @@ export class HttpProxyHandler {
     private readonly inFlightLoads = new Map<string, Promise<ProxyResult>>();
     private readonly inFlightDirectPlaybacks = new Map<string, Promise<{ result: LavalinkLoadResult | null; cacheStatus: "HIT" | "MISS"; httpStatus: number }>>();
     private readonly circuits = new Map<string, CircuitState>();
+    private readonly sourceStats = new SourceStats();
     private readonly traces: RoutingTrace[] = [];
     private readonly runtimeStats: RuntimeStats = {
         coalescedRequests: 0,
@@ -252,10 +254,14 @@ export class HttpProxyHandler {
 
     private healthSnapshot() {
         const cacheReady = !this.config.dragonfly.enabled || this.cache.isConnected;
+        const node = this.nodePool.getHealthSnapshot()[this.nodePool.getDefaultNode().id];
+        // The last probe counts, not only the failure threshold.
+        const nodeReady = node ? node.isHealthy && !node.error : true;
         return {
-            status: cacheReady ? "ok" : "degraded",
+            status: cacheReady && nodeReady ? "ok" : "degraded",
             ready: true,
             cacheReady,
+            nodeReady,
             uptimeSeconds: Math.floor((Date.now() - this.startTime) / 1000),
         };
     }
@@ -272,6 +278,7 @@ export class HttpProxyHandler {
             connectedEventHubClients: this.eventHub.connectedClientCount,
             configuredUpstreams: Object.keys(this.config.upstreams),
             circuitBreakers: this.circuitSnapshot(),
+            sources: this.sourceStats.snapshot(),
             remappingEnabled: this.config.remapping.enabled,
         };
     }
@@ -415,10 +422,17 @@ export class HttpProxyHandler {
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([key, value]) => `${key}=${value}`)
             .join("&");
+        const identifier = url.searchParams.get("identifier");
+        const measure = (result: ProxyResult) => {
+            const kind = result.headers?.["X-Proxy-Cache"] === "HIT" ? "hit" : "miss";
+            if (identifier) this.sourceStats.latency(identifier, kind, performance.now() - requestStartedAt);
+        };
         const existing = this.inFlightLoads.get(cacheKey);
         if (existing) {
             this.runtimeStats.coalescedRequests++;
             const result = await existing;
+            measure(result);
+            if (identifier) this.recordCoalescedTrace(identifier, result, requestStartedAt);
             return { ...result, headers: { ...result.headers, "X-Proxy-Coalesced": "HIT" } };
         }
 
@@ -435,10 +449,30 @@ export class HttpProxyHandler {
         const promise = this.resolveLoadTracks(req, url, requestStartedAt);
         this.inFlightLoads.set(cacheKey, promise);
         try {
-            return await promise;
+            const result = await promise;
+            measure(result);
+            return result;
         } finally {
             if (this.inFlightLoads.get(cacheKey) === promise) this.inFlightLoads.delete(cacheKey);
         }
+    }
+
+    private recordCoalescedTrace(identifier: string, result: ProxyResult, requestStartedAt: number): void {
+        this.recordTrace({
+            id: crypto.randomUUID(),
+            timestamp: Date.now(),
+            rawIdentifier: identifier,
+            finalIdentifier: identifier,
+            category: classifyIdentifier(identifier),
+            cacheStatus: "COALESCED",
+            appliedRules: [],
+            attempts: [],
+            finalTarget: "coalesced",
+            success: result.status < 400,
+            status: result.status,
+            durationMs: Math.round(performance.now() - requestStartedAt),
+            resultSummary: this.summarizeLoadResult(result.data as LavalinkLoadResult),
+        });
     }
 
     private async handlePrefetch(req: Request, requestStartedAt: number): Promise<Response> {
@@ -983,6 +1017,7 @@ export class HttpProxyHandler {
             }, { durationToleranceMs: this.config.remapping.bridgeDurationToleranceMs });
 
             if (bridge.success && bridge.result && this.isValidLoadResult(bridge.result)) {
+                if (bridge.finalTarget !== "deezer") this.sourceStats.count(rawIdentifier, "fallbacks");
                 let resultData = bridge.result;
                 const totalDuration = Math.round(performance.now() - requestStartedAt);
                 const bridgeDuration = Math.round(performance.now() - bridgeStart);
@@ -1299,6 +1334,7 @@ export class HttpProxyHandler {
             }
 
             usedRuleNames.add(fallback.rule.name);
+            this.sourceStats.count(rawIdentifier, "fallbacks");
             currentIdentifier = fallback.nextIdentifier;
             targetNode = fallback.targetNode;
             isEventHub = fallback.isEventHub;
@@ -1323,7 +1359,7 @@ export class HttpProxyHandler {
             attempts: cascadeAttempts,
             finalTarget: finalTargetName,
             success: false,
-            status: lastHttpStatus || 502,
+            status: sawEmpty && !sawFailure ? 200 : lastHttpStatus || 502,
             durationMs: totalDuration,
             error: failure.message || `Proxy failed after ${attempt} attempts`,
         });
@@ -1405,7 +1441,10 @@ export class HttpProxyHandler {
             // A call cut short by the request's deadline says nothing about the node.
             if (isTimeout && timeoutMs < nodeTimeoutMs) this.releaseProbe(targetNode, identifier);
             else this.recordOutcome(targetNode, identifier, isTimeout ? "timeout" : error instanceof ResponseTooLargeError ? "ok" : "node");
-            if (isTimeout) this.runtimeStats.upstreamTimeouts++;
+            if (isTimeout) {
+                this.runtimeStats.upstreamTimeouts++;
+                this.sourceStats.count(identifier, "timeouts");
+            }
             const message = `${isTimeout ? "Timeout" : "Connection failure"} to ${targetNode.id}: ${error instanceof Error ? error.message : error}`;
             return {
                 data: null,
@@ -1517,15 +1556,7 @@ export class HttpProxyHandler {
 
     /** What a timeout is counted against: the search prefix or the link's host. */
     private sourceCircuitKey(node: UpstreamNodeConfig, identifier: string): string {
-        let source = identifier.match(/^([a-z0-9_-]+):/i)?.[1]?.toLowerCase() ?? "other";
-        if (source === "http" || source === "https") {
-            try {
-                source = new URL(identifier).hostname;
-            } catch {
-                source = "other";
-            }
-        }
-        return `${this.circuitKey(node)}|${source}`;
+        return `${this.circuitKey(node)}|${sourceOf(identifier)}`;
     }
 
     private canAttempt(node: UpstreamNodeConfig, identifier: string): boolean {

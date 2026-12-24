@@ -156,8 +156,8 @@ Do not return `CUSTOM_TRACK_ENCODED` or metadata-only synthetic tracks. The v2 b
 
 | Route | Authentication | Purpose |
 |---|---|---|
-| `GET /proxy/health` | Public/minimal | Process/cache readiness |
-| `GET /proxy/stats` | Lavalink password | Cache, breaker, RPC, and coalescing stats |
+| `GET /proxy/health` | Public/minimal | Process, cache and default node readiness |
+| `GET /proxy/stats` | Lavalink password | Cache, breaker, RPC and coalescing stats; latency, fallbacks and timeouts per source |
 | `GET /proxy/monitoring` | Lavalink password | Combined health and operational snapshot for admin dashboards |
 | `POST /proxy/cache/clear` | Lavalink password | SCAN/UNLINK this proxy namespace |
 | `/v4/*` | Lavalink password | Proxied Lavalink/NodeLink API |
