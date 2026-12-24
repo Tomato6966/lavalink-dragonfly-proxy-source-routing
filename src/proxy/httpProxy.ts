@@ -754,6 +754,8 @@ export class HttpProxyHandler {
                     if (playableTrack) {
                         resolvedTrackEncoded = playableTrack.encoded;
                         body.track.encoded = playableTrack.encoded;
+                        // Lavalink refuses a track that carries both.
+                        delete body.track.identifier;
                         cacheStatus = loadResult.cacheStatus;
                         if (!body.track.userData && playableTrack.userData) {
                             body.track.userData = playableTrack.userData;
