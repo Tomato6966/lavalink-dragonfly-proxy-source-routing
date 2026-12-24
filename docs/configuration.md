@@ -14,6 +14,8 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `HOST` | `0.0.0.0` | Bind IP address |
 | `PASSWORD` | `<passwort>` | Authorization password for bots |
 | `FORWARD_TIMEOUT_MS` | `10000` | Timeout for calls passed through to a node (player updates, lyrics, decoding) |
+| `SEARCH_BUDGET_MS` | `6000` | Everything one search may take, all fallbacks included |
+| `LINK_BUDGET_MS` | `8000` | The same for a link |
 | `MAX_IN_FLIGHT_REQUESTS` | `1000` | Maximum simultaneous in-flight load requests |
 | `MAX_LOAD_RESULT_BYTES` | `8388608` | Max response payload size (8 MB) |
 | `WS_MAX_QUEUE_MESSAGES` | `256` | Max WebSocket outbound queue buffer length |

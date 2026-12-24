@@ -132,6 +132,10 @@ export interface ProxyServerConfig {
     upstreamRequestTimeoutMs?: number;
     /** Limit for calls passed through to a node, such as player updates (default 10000). */
     forwardTimeoutMs?: number;
+    /** Everything one search may take, all fallbacks included (default 6000). */
+    searchBudgetMs?: number;
+    /** The same for a link or other direct identifier (default 8000). */
+    linkBudgetMs?: number;
     maxLoadResultBytes?: number;
     maxInFlightRequests?: number;
     websocketMaxQueueMessages?: number;

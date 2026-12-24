@@ -121,6 +121,10 @@ export const config: LavalinkProxyConfig = {
         // Timeout for calls passed through to a node: player updates, lyrics, decoding (default: 10,000ms)
         forwardTimeoutMs: Number(process.env.FORWARD_TIMEOUT_MS || 10000),
 
+        // Everything one load may take, all fallbacks included (defaults: search 6,000ms, link 8,000ms)
+        searchBudgetMs: Number(process.env.SEARCH_BUDGET_MS || 6000),
+        linkBudgetMs: Number(process.env.LINK_BUDGET_MS || 8000),
+
         // Maximum payload size in bytes accepted from upstream before skipping caching / parsing (default: 8MB)
         maxLoadResultBytes: Number(process.env.MAX_LOAD_RESULT_BYTES || 8 * 1024 * 1024),
 
