@@ -122,6 +122,8 @@ export interface ProxyServerConfig {
     host: string;
     password: string;
     upstreamRequestTimeoutMs?: number;
+    /** Limit for calls passed through to a node, such as player updates (default 10000). */
+    forwardTimeoutMs?: number;
     maxLoadResultBytes?: number;
     maxInFlightRequests?: number;
     websocketMaxQueueMessages?: number;
