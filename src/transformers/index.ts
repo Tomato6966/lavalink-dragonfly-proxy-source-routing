@@ -50,6 +50,35 @@ export async function fetchYouTubeOEmbedTitle(urlOrId: string): Promise<{ title:
     return null;
 }
 
+const YOUTUBE_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/i;
+const SPOTIFY_LINK_HOSTS = /^(open|play)\.spotify\.com$/i;
+
+/**
+ * Remove known tracking parameters, each only where it is known to be one. Everything else stays byte
+ * for byte: `list` and `index` select a playlist, and other hosts may sign their query.
+ */
+export function stripTrackingParameters(identifier: string): string {
+    if (!identifier.startsWith("http://") && !identifier.startsWith("https://")) return identifier;
+    let host: string;
+    try {
+        host = new URL(identifier).hostname;
+    } catch {
+        return identifier;
+    }
+    const isTracking = (name: string) =>
+        /^utm_/i.test(name) ||
+        name === "fbclid" ||
+        (name === "si" && (YOUTUBE_HOSTS.test(host) || SPOTIFY_LINK_HOSTS.test(host))) ||
+        (name === "pp" && YOUTUBE_HOSTS.test(host));
+
+    const [, base, query, fragment] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(identifier)!;
+    if (!query) return identifier;
+    const parts = query.slice(1).split("&");
+    const kept = parts.filter((part) => !isTracking(part.split("=", 1)[0]!));
+    if (kept.length === parts.length) return identifier;
+    return base + (kept.length ? `?${kept.join("&")}` : "") + (fragment ?? "");
+}
+
 /**
  * In-Process Transformation and Fallback Function Registry
  */
@@ -68,19 +97,7 @@ export class TransformerRegistry {
 
     private registerDefaultTransformers(): void {
         // Strip tracking parameters from URLs
-        this.registerQueryTransformer("cleanUrlTracking", (identifier: string) => {
-            try {
-                if (identifier.startsWith("http://") || identifier.startsWith("https://")) {
-                    const url = new URL(identifier);
-                    const toDelete = ["si", "utm_source", "utm_medium", "utm_campaign", "feature", "fbclid", "pp", "list", "index"];
-                    toDelete.forEach((param) => url.searchParams.delete(param));
-                    return url.toString();
-                }
-            } catch {
-                // Ignore invalid URLs
-            }
-            return identifier;
-        });
+        this.registerQueryTransformer("cleanUrlTracking", stripTrackingParameters);
 
         // Force normalized ISRC
         this.registerQueryTransformer("normalizeIsrc", (identifier: string) => {

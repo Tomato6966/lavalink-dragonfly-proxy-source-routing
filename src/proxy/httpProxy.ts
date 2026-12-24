@@ -684,9 +684,10 @@ export class HttpProxyHandler {
                 : null;
         }
         if (loadResult.loadType === "playlist") {
-            return loadResult.data?.tracks?.length > 0 && loadResult.data.tracks[0].encoded
-                ? loadResult.data.tracks[0]
-                : null;
+            // The track the link points at, e.g. the video of `watch?v=…&list=…`.
+            const tracks = loadResult.data?.tracks ?? [];
+            const track = tracks[loadResult.data?.info?.selectedTrack ?? -1] ?? tracks[0];
+            return track?.encoded ? track : null;
         }
         return null;
     }
@@ -966,7 +967,7 @@ export class HttpProxyHandler {
                 const bridgeDuration = Math.round(performance.now() - bridgeStart);
 
                 // Re-ranking
-                if (this.config.remapping.searchReRankingEnabled !== false && (resultData.loadType === "search" || resultData.loadType === "playlist")) {
+                if (this.config.remapping.searchReRankingEnabled !== false && resultData.loadType === "search") {
                     const reRank = optimizeSearchOrder(rawIdentifier, resultData);
                     if (reRank.reOrdered) resultData = reRank.result;
                 }
@@ -1161,9 +1162,11 @@ export class HttpProxyHandler {
                 // Mid-Request Search Algorithm Optimization (re-rank cover/tribute/remix noise)
                 if (
                     this.config.remapping.searchReRankingEnabled !== false &&
-                    (resultData.loadType === "search" || resultData.loadType === "playlist")
+                    resultData.loadType === "search"
                 ) {
-                    const reRank = optimizeSearchOrder(rawIdentifier, resultData);
+                    // A link that fell back to a search is ranked against that search, not its address.
+                    const rankQuery = classifyIdentifier(rawIdentifier) === "search" ? rawIdentifier : currentIdentifier;
+                    const reRank = optimizeSearchOrder(rankQuery, resultData);
                     if (reRank.reOrdered) {
                         resultData = reRank.result;
                         if (reRank.topTrackChanged && this.config.logging.logRoutes) {
