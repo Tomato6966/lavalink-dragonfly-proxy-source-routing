@@ -970,18 +970,12 @@ export class HttpProxyHandler {
                 }
                 const up = await this.loadFromUpstream(req, url, bridgeTarget, id);
                 return up.data;
-            });
+            }, { durationToleranceMs: this.config.remapping.bridgeDurationToleranceMs });
 
             if (bridge.success && bridge.result && this.isValidLoadResult(bridge.result)) {
                 let resultData = bridge.result;
                 const totalDuration = Math.round(performance.now() - requestStartedAt);
                 const bridgeDuration = Math.round(performance.now() - bridgeStart);
-
-                // Re-ranking
-                if (this.config.remapping.searchReRankingEnabled !== false && resultData.loadType === "search") {
-                    const reRank = optimizeSearchOrder(rawIdentifier, resultData);
-                    if (reRank.reOrdered) resultData = reRank.result;
-                }
 
                 // Source Masking ("Source Illusion")
                 const maskEnabled = this.config.remapping.maskSourceToRequested !== false;

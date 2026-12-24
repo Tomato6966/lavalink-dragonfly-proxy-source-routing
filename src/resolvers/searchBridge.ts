@@ -1,5 +1,6 @@
 import type { LavalinkLoadResult, LavalinkTrack } from "../types";
 import { optimizeSearchOrder, normalizeMusicHomophones } from "../transformers/searchReRanker";
+import { isSameSong, sameTitleAndArtist } from "./sameSong";
 
 export interface BridgeContext {
     rawIdentifier: string;
@@ -31,17 +32,22 @@ function cleanQueryTerm(query: string): string {
  * and extracts clean metadata from YouTube title formats.
  */
 export function buildTargetedQuery(track: LavalinkTrack): string {
+    const { artist, title } = extractArtistTitle(track);
+    return artist && title ? `${artist} - ${title}` : title || artist;
+}
+
+export function extractArtistTitle(track: LavalinkTrack): { artist: string; title: string } {
     let author = (track.info.author || "")
         .replace(/\s*-\s*Topic$/i, "")
         .replace(/VEVO$/i, "")
-        .replace(/\s*[([]?\s*(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]?/gi, "")
+        .replace(/(?:\s*[([]\s*|\s+)(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]?/gi, "")
         .replace(/\s*,\s*.*$/i, "")
         .trim();
 
     let title = (track.info.title || "")
         .replace(/\s*[([](?:official|audio|video|music\s*video|lyrics?\s*(?:video)?|hd|hq|4k|single\s*version|from\s+[^)\]]+|soundtrack)[^)\]]*[)\]]/gi, "")
         .replace(/\s*-\s*(?:single|from\s+.*|soundtrack.*)$/i, "")
-        .replace(/\s*[([]?\s*(?:feat\.?|ft\.?|featuring)\s+.*$/gi, "")
+        .replace(/(?:\s*[([]\s*|\s+)(?:feat\.?|ft\.?|featuring)\s+.*$/gi, "")
         .trim();
 
     // If title contains "Artist - Title", extract the true artist and title
@@ -65,10 +71,7 @@ export function buildTargetedQuery(track: LavalinkTrack): string {
         }
     }
 
-    if (author && title) {
-        return `${author} - ${title}`;
-    }
-    return title || author;
+    return { artist: author, title };
 }
 
 /**
@@ -100,7 +103,8 @@ function hasPlayableTracks(res: LavalinkLoadResult | null): boolean {
  */
 export async function resolveYtmToDeezerBridge(
     rawQuery: string,
-    executeUpstreamSearch: (identifier: string) => Promise<LavalinkLoadResult | null>
+    executeUpstreamSearch: (identifier: string) => Promise<LavalinkLoadResult | null>,
+    options: { durationToleranceMs?: number } = {}
 ): Promise<BridgeResult> {
     const rawClean = cleanQueryTerm(rawQuery);
     const cleanQuery = normalizeMusicHomophones(rawClean);
@@ -155,12 +159,29 @@ export async function resolveYtmToDeezerBridge(
     // Step 4: Resolve on Deezer
     const dzResult = await executeUpstreamSearch(dzIdentifier);
 
-    if (hasPlayableTracks(dzResult) && dzResult) {
-        // Step 5: Deezer resolution succeeded!
-        const reRankedDz = optimizeSearchOrder(dzIdentifier, dzResult);
-        const tracks = reRankedDz.result.loadType === "search"
+    // Deezer answers almost any query with something: only the same song may replace the YouTube result.
+    const reRankedDz = hasPlayableTracks(dzResult) && dzResult ? optimizeSearchOrder(dzIdentifier, dzResult) : null;
+    const candidates = !reRankedDz
+        ? []
+        : reRankedDz.result.loadType === "search"
             ? (reRankedDz.result.data as LavalinkTrack[])
             : ((reRankedDz.result.data as any)?.tracks as LavalinkTrack[] || []);
+    const song = extractArtistTitle(topYtTrack);
+    const ytCandidates = reRankedYt.result.loadType === "search" ? (reRankedYt.result.data as LavalinkTrack[]) : [topYtTrack];
+    const wanted = {
+        ...song,
+        // Other uploads of the song count too: a music video is often longer than the recording.
+        references: ytCandidates.filter((track) => track === topYtTrack || sameTitleAndArtist(song, {
+            ...track,
+            info: { ...track.info, ...extractArtistTitle(track), author: extractArtistTitle(track).artist },
+        })),
+    };
+    const match = candidates.find((track) => isSameSong(wanted, track, options.durationToleranceMs ?? 5000));
+
+    if (reRankedDz && match) {
+        // Step 5: Deezer resolution succeeded! The matching track goes first.
+        const tracks = [match, ...candidates.filter((track) => track !== match)];
+        if (reRankedDz.result.loadType === "search") reRankedDz.result.data = tracks;
 
         tracks.forEach((track) => {
             track.pluginInfo = {
