@@ -13,6 +13,7 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `PORT` | `2332` | HTTP and WebSocket listening port |
 | `HOST` | `0.0.0.0` | Bind IP address |
 | `PASSWORD` | `M!v4tor2026` | Authorization password for bots |
+| `FORWARD_TIMEOUT_MS` | `10000` | Timeout for calls passed through to a node (player updates, lyrics, decoding) |
 | `MAX_IN_FLIGHT_REQUESTS` | `1000` | Maximum simultaneous in-flight load requests |
 | `MAX_LOAD_RESULT_BYTES` | `8388608` | Max response payload size (8 MB) |
 | `WS_MAX_QUEUE_MESSAGES` | `256` | Max WebSocket outbound queue buffer length |

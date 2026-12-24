@@ -295,6 +295,7 @@ export class HttpProxyHandler {
                 primaryPlaybackNode: this.config.server.primaryPlaybackNode || "default",
                 playerRouting: this.config.server.playerRouting || [],
                 upstreamRequestTimeoutMs: this.config.server.upstreamRequestTimeoutMs,
+                forwardTimeoutMs: this.forwardTimeoutMs(),
                 maxLoadResultBytes: this.config.server.maxLoadResultBytes,
                 maxInFlightRequests: this.config.server.maxInFlightRequests,
             },
@@ -646,7 +647,7 @@ export class HttpProxyHandler {
                 headers,
                 body: JSON.stringify(missTracks),
                 redirect: "manual",
-                signal: AbortSignal.timeout(this.config.server.upstreamRequestTimeoutMs ?? 5000),
+                signal: AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             if (response.ok) {
@@ -817,7 +818,7 @@ export class HttpProxyHandler {
                 headers,
                 body: bodyText,
                 redirect: "manual",
-                signal: AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),
+                signal: AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             const responseHeaders = new Headers(response.headers);
@@ -1411,6 +1412,14 @@ export class HttpProxyHandler {
     }
 
     /**
+     * Limit for calls passed through to a node (player updates, lyrics, decoding). The load-attempt
+     * timeouts are shorter so a fallback can follow; here the client is the one waiting.
+     */
+    private forwardTimeoutMs(): number {
+        return this.config.server.forwardTimeoutMs ?? 10_000;
+    }
+
+    /**
      * The one place that builds a URL for a node. Host, port and credentials always come from the node:
      * the request only fills in path and query, so `//host/x` stays a path.
      */
@@ -1475,7 +1484,7 @@ export class HttpProxyHandler {
                 redirect: "manual",
                 signal: isStreamingRoute
                     ? req.signal
-                    : AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),
+                    : AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             const responseHeaders = new Headers(response.headers);

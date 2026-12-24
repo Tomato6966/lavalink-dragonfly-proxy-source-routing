@@ -117,6 +117,9 @@ export const config: LavalinkProxyConfig = {
         // Total timeout in milliseconds for upstream REST requests before triggering fallback cascades (default: 3500ms)
         upstreamRequestTimeoutMs: Number(process.env.UPSTREAM_REQUEST_TIMEOUT_MS || 3500),
 
+        // Timeout for calls passed through to a node: player updates, lyrics, decoding (default: 10,000ms)
+        forwardTimeoutMs: Number(process.env.FORWARD_TIMEOUT_MS || 10000),
+
         // Maximum payload size in bytes accepted from upstream before skipping caching / parsing (default: 8MB)
         maxLoadResultBytes: Number(process.env.MAX_LOAD_RESULT_BYTES || 8 * 1024 * 1024),
 
