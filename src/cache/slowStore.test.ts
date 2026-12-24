@@ -3,10 +3,11 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { DragonflyCacheManager } from "./index";
 
 /** The reply of the fake store to one command. Test values are ASCII, so string lengths are byte lengths. */
-function replyTo(command: string): string {
+function replyTo(command: string, stored: { value: string; remainingMs: number }): string {
     const info = "redis_version:7.0.0\r\nloading:0\r\n";
     if (command === "info") return `$${info.length}\r\n${info}\r\n`;
-    if (command === "get") return "$-1\r\n";
+    if (command === "get") return stored.value ? `$${stored.value.length}\r\n${stored.value}\r\n` : "$-1\r\n";
+    if (command === "pttl") return `:${stored.remainingMs}\r\n`;
     return "+OK\r\n";
 }
 
@@ -23,7 +24,7 @@ function takeCommand(text: string): { args: string[]; rest: string } | null {
 
 /** Speaks just enough RESP. After `delayMs` is set, every command is answered that late. */
 function fakeStore() {
-    const store = { delayMs: 0, commands: [] as string[] };
+    const store = { delayMs: 0, commands: [] as string[], value: "", remainingMs: -2 };
     const server = Bun.listen<{ pending: string; order: Promise<unknown> }>({
         hostname: "127.0.0.1",
         port: 0,
@@ -40,7 +41,7 @@ function fakeStore() {
                     const delay = store.delayMs;
                     socket.data.order = socket.data.order
                         .then(() => (delay ? Bun.sleep(delay) : undefined))
-                        .then(() => socket.write(replyTo(command)));
+                        .then(() => socket.write(replyTo(command, store)));
                 }
                 socket.data.pending = text;
             },
@@ -103,5 +104,17 @@ describe("slow Dragonfly", () => {
         await Bun.sleep(150);
         expect(cache.stats.errors).toBe(2);
         expect(cache.stats.writes).toBe(0);
+    });
+});
+
+describe("L1 copy of a stored entry", () => {
+    it("lives no longer than the entry has left", async () => {
+        const { cache, store } = await connected();
+        store.value = '{"a":1}';
+        store.remainingMs = 40;
+        expect(await cache.get("search", "ytsearch:a")).toEqual({ a: 1 });
+        store.value = "";
+        await Bun.sleep(80);
+        expect(await cache.get("search", "ytsearch:a")).toBeNull();
     });
 });

@@ -213,12 +213,12 @@ export class DragonflyCacheManager {
      * A GET under its own limit, shorter than the command timeout: a request waits for it, and asking the
      * node is better than waiting on a slow store.
      */
-    private async read(client: Redis, key: string): Promise<string | null> {
+    private async read<T>(command: Promise<T>): Promise<T> {
         const limit = this.config.readTimeoutMs ?? 200;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
             return await Promise.race([
-                client.get(key),
+                command,
                 new Promise<never>((_, reject) => {
                     timer = setTimeout(() => reject(new Error(`read took longer than ${limit}ms`)), limit);
                 }),
@@ -297,7 +297,10 @@ export class DragonflyCacheManager {
         }
 
         try {
-            const raw = await this.read(this.client, key);
+            // Sent together: the remaining life bounds how long the L1 copy may live.
+            const [raw, remainingMs] = await this.read(
+                Promise.all([this.client.get(key), this.client.pttl(key).catch(() => -1)])
+            );
             if (raw !== null) {
                 const bytes = Buffer.byteLength(raw, "utf8");
                 const maxEntryBytes = this.config.maxEntryBytes ?? 4 * 1024 * 1024;
@@ -308,7 +311,10 @@ export class DragonflyCacheManager {
                 }
                 const value: unknown = JSON.parse(raw);
                 this.stats.hits++;
-                this.setMemory(key, value, this.config.memoryTtlSeconds ?? 5, bytes);
+                const remaining = typeof remainingMs === "number" && remainingMs > 0
+                    ? remainingMs / 1000
+                    : this.config.memoryTtlSeconds ?? 5;
+                this.setMemory(key, value, remaining, bytes);
                 if (this.config.maxCachedEntries > 0) {
                     void this.client.zadd(this.lruIndexKey, Date.now(), key).catch(() => undefined);
                 }
@@ -352,7 +358,7 @@ export class DragonflyCacheManager {
         }
         if (!bestMatch) return null;
 
-        const raw = await this.read(this.client, this.formatKey("search", bestMatch.rawIdentifier, namespace));
+        const raw = await this.read(this.client.get(this.formatKey("search", bestMatch.rawIdentifier, namespace)));
         if (raw === null) {
             this.fuzzySearchIndex = this.fuzzySearchIndex.filter((entry) => entry !== bestMatch);
             this.refreshMemoryStats();
@@ -523,7 +529,7 @@ export class DragonflyCacheManager {
     public async getLearnedRoute(rawIdentifier: string, namespace = ""): Promise<LearnedRoute | null> {
         if (!this.isConnected || !this.client || !this.config.enabled) return null;
         try {
-            const raw = await this.read(this.client, this.formatLearnedRouteKey(rawIdentifier, namespace));
+            const raw = await this.read(this.client.get(this.formatLearnedRouteKey(rawIdentifier, namespace)));
             return raw ? JSON.parse(raw) as LearnedRoute : null;
         } catch {
             return null;

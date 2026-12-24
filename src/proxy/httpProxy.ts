@@ -5,7 +5,7 @@ import type { EventHubManager } from "../eventHub";
 import { buildEmptyResult, buildErrorResult } from "../builders";
 import { isLavalinkLoadResult, isPlayableLoadResult } from "../validation/lavalink";
 import { optimizeSearchOrder } from "../transformers";
-import { resolveYtmToDeezerBridge, applySourceMasking } from "../resolvers";
+import { resolveYtmToDeezerBridge, applySourceMasking, extractRequestedSource } from "../resolvers";
 
 function formatTimestamp(): string {
     const date = new Date();
@@ -311,6 +311,8 @@ export class HttpProxyHandler {
                 searchTtlSeconds: this.config.dragonfly.searchTtlSeconds,
                 trackTtlSeconds: this.config.dragonfly.trackTtlSeconds,
                 lyricsTtlSeconds: this.config.dragonfly.lyricsTtlSeconds,
+                fallbackTtlSeconds: this.config.dragonfly.fallbackTtlSeconds ?? 600,
+                playlistTtlSeconds: this.config.dragonfly.playlistTtlSeconds ?? 21_600,
                 fuzzySearchEnabled: this.config.dragonfly.fuzzySearchEnabled,
                 fuzzySearchThreshold: this.config.dragonfly.fuzzySearchThreshold,
                 maxCachedEntries: this.config.dragonfly.maxCachedEntries,
@@ -896,7 +898,7 @@ export class HttpProxyHandler {
                 if (this.config.logging.logHits) {
                     console.log(`[${formatTimestamp()}] [Proxy:Cache:HIT:Remapped] ${preResult.cacheCategory} "${currentIdentifier}" (for "${rawIdentifier}") (${took}ms)`);
                 }
-                await this.cache.set(rawCategory, rawIdentifier, remappedCached, undefined, playbackEncodingScope);
+                await this.cache.set(rawCategory, rawIdentifier, remappedCached, this.resultTtl(remappedCached, false), playbackEncodingScope);
                 this.recordTrace({
                     id: traceId,
                     timestamp: Date.now(),
@@ -985,11 +987,12 @@ export class HttpProxyHandler {
                 const maskEnabled = this.config.remapping.maskSourceToRequested !== false;
                 resultData = applySourceMasking(resultData, rawIdentifier, maskEnabled);
 
-                // Cache both raw and intermediate identifiers
+                // Cache the raw identifier, and the targeted Deezer query only if Deezer answered it
+                const ttl = this.resultTtl(resultData, bridge.finalTarget !== "deezer");
                 await Promise.all([
-                    this.cache.set(rawCategory, rawIdentifier, resultData, undefined, playbackEncodingScope),
-                    bridge.intermediateQuery
-                        ? this.cache.set(classifyIdentifier(bridge.intermediateQuery), bridge.intermediateQuery, resultData, undefined, playbackEncodingScope)
+                    this.cache.set(rawCategory, rawIdentifier, resultData, ttl, playbackEncodingScope),
+                    bridge.finalTarget === "deezer" && bridge.intermediateQuery && this.sameMasking(rawIdentifier, bridge.intermediateQuery)
+                        ? this.cache.set(classifyIdentifier(bridge.intermediateQuery), bridge.intermediateQuery, resultData, ttl, playbackEncodingScope)
                         : Promise.resolve(),
                 ]);
 
@@ -1190,14 +1193,18 @@ export class HttpProxyHandler {
                 resultData = applySourceMasking(resultData, rawIdentifier, maskEnabled);
 
                 const currentCategory = classifyIdentifier(currentIdentifier);
+                const isFallback = usedRuleNames.size > 0 ||
+                    (usedLearnedFastPath && currentIdentifier !== preResult.transformedIdentifier);
+                const ttl = this.resultTtl(resultData, isFallback);
                 await Promise.all([
-                    this.cache.set(currentCategory, currentIdentifier, resultData, undefined, playbackEncodingScope),
-                    rawIdentifier === currentIdentifier
+                    this.cache.set(rawCategory, rawIdentifier, resultData, ttl, playbackEncodingScope),
+                    // A fallback is kept only for the request that needed it.
+                    rawIdentifier === currentIdentifier || isFallback || !this.sameMasking(rawIdentifier, currentIdentifier)
                         ? Promise.resolve()
-                        : this.cache.set(rawCategory, rawIdentifier, resultData, undefined, playbackEncodingScope),
+                        : this.cache.set(currentCategory, currentIdentifier, resultData, ttl, playbackEncodingScope),
                 ]);
 
-                if (this.config.remapping.routeLearning !== false && (attempt > 1 || preResult.isRemapped || usedLearnedFastPath)) {
+                if (this.config.remapping.routeLearning !== false && !usedLearnedFastPath && (attempt > 1 || preResult.isRemapped)) {
                     const targetNodeName = Object.keys(this.config.upstreams).find(
                         (name) => this.config.upstreams[name] === targetNode || this.config.upstreams[name].url === targetNode.url
                     ) ?? "default";
@@ -1211,7 +1218,7 @@ export class HttpProxyHandler {
                         encodingScope: attemptEncodingScope,
                         learnedAt: Date.now(),
                         attemptsSaved: Math.max(1, attempt - 1),
-                    }, this.config.remapping.routeLearningTtlSeconds ?? 1800, playbackEncodingScope);
+                    }, Math.min(this.config.remapping.routeLearningTtlSeconds ?? 1800, ttl ?? Number.MAX_SAFE_INTEGER), playbackEncodingScope);
                 }
 
                 const totalDuration = Math.round(performance.now() - requestStartedAt);
@@ -1413,6 +1420,26 @@ export class HttpProxyHandler {
             text += decoder.decode(value, { stream: true });
         }
         return text + decoder.decode();
+    }
+
+    /**
+     * How long a result may be served. A fallback stands in for a source that failed just now, and a
+     * playlist changes; neither keeps the long default (undefined).
+     */
+    private resultTtl(result: LavalinkLoadResult, isFallback: boolean): number | undefined {
+        if (isFallback) return this.config.dragonfly.fallbackTtlSeconds ?? 600;
+        if (result.loadType === "playlist") return this.config.dragonfly.playlistTtlSeconds ?? 21_600;
+        return undefined;
+    }
+
+    /**
+     * Whether an answer masked for `rawIdentifier` may also be stored under `otherIdentifier`: not if a
+     * later request for that one would be told it came from somewhere else.
+     */
+    private sameMasking(rawIdentifier: string, otherIdentifier: string): boolean {
+        if (this.config.remapping.maskSourceToRequested === false) return true;
+        const masked = extractRequestedSource(rawIdentifier);
+        return masked === null || masked === extractRequestedSource(otherIdentifier);
     }
 
     private isValidLoadResult(data: unknown): data is LavalinkLoadResult {
