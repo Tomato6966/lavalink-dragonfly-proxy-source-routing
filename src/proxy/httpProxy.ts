@@ -489,6 +489,7 @@ export class HttpProxyHandler {
                         Authorization: node.password || this.config.server.password,
                         Accept: "application/json",
                     },
+                    redirect: "manual",
                     signal: AbortSignal.timeout(timeoutMs),
                 });
                 if (res.ok) {
@@ -644,6 +645,7 @@ export class HttpProxyHandler {
                 method: "POST",
                 headers,
                 body: JSON.stringify(missTracks),
+                redirect: "manual",
                 signal: AbortSignal.timeout(this.config.server.upstreamRequestTimeoutMs ?? 5000),
             });
 
@@ -812,6 +814,7 @@ export class HttpProxyHandler {
                 method: req.method,
                 headers,
                 body: bodyText,
+                redirect: "manual",
                 signal: AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),
             });
 
@@ -1318,6 +1321,7 @@ export class HttpProxyHandler {
                     "Accept-Encoding": "identity",
                     "User-Agent": req.headers.get("user-agent") || "LavalinkDragonflyProxy/2",
                 },
+                redirect: "manual",
                 signal: AbortSignal.timeout(timeoutMs),
             });
             const responseText = await this.readBoundedText(response, maxBytes);
@@ -1404,9 +1408,15 @@ export class HttpProxyHandler {
         return node.encodingScope?.trim() || node.id;
     }
 
+    /**
+     * The one place that builds a URL for a node. Host, port and credentials always come from the node:
+     * the request only fills in path and query, so `//host/x` stays a path.
+     */
     private createUpstreamUrl(targetNode: UpstreamNodeConfig, path: string, search = ""): URL {
-        const base = targetNode.url.endsWith("/") ? targetNode.url : `${targetNode.url}/`;
-        return new URL(`${path.replace(/^\//, "")}${search}`, base);
+        const url = new URL(targetNode.url);
+        url.pathname = `${url.pathname.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
+        url.search = search;
+        return url;
     }
 
     private circuitKey(node: UpstreamNodeConfig): string {
@@ -1460,6 +1470,7 @@ export class HttpProxyHandler {
                 method: req.method,
                 headers,
                 body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+                redirect: "manual",
                 signal: isStreamingRoute
                     ? req.signal
                     : AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),

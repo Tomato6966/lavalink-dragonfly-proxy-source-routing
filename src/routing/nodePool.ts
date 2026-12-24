@@ -329,6 +329,7 @@ export class UpstreamNodePool {
             const url = `${node.url.replace(/\/$/, "")}/version`;
             const res = await fetch(url, {
                 headers: { Authorization: node.password || this.config.server.password },
+                redirect: "manual",
                 signal: AbortSignal.timeout(timeoutMs),
             });
             const latency = Math.round(performance.now() - start);
