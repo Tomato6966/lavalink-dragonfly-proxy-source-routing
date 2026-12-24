@@ -303,6 +303,8 @@ export class HttpProxyHandler {
                 forwardTimeoutMs: this.forwardTimeoutMs(),
                 maxLoadResultBytes: this.config.server.maxLoadResultBytes,
                 maxInFlightRequests: this.config.server.maxInFlightRequests,
+                searchBudgetMs: this.config.server.searchBudgetMs ?? 6000,
+                linkBudgetMs: this.config.server.linkBudgetMs ?? 8000,
             },
             dragonfly: {
                 enabled: this.config.dragonfly.enabled,
@@ -851,6 +853,13 @@ export class HttpProxyHandler {
         const cascadeAttempts: CascadeAttemptTrace[] = [];
         const playbackEncodingScope = this.encodingScope(this.nodePool.getDefaultNode());
         const rawCategory = classifyIdentifier(rawIdentifier);
+        // One limit for everything this request asks for: the client stops waiting at its own.
+        const deadline = requestStartedAt + (rawCategory === "search"
+            ? this.config.server.searchBudgetMs ?? 6000
+            : this.config.server.linkBudgetMs ?? 8000);
+        const sent = new Map<string, Awaited<ReturnType<HttpProxyHandler["loadFromUpstream"]>>>();
+        let sawEmpty = false;
+        let sawFailure = false;
 
         const initialCached = await this.cache.get(rawCategory, rawIdentifier, playbackEncodingScope) as LavalinkLoadResult | null;
         if (initialCached && this.isValidLoadResult(initialCached)) {
@@ -968,7 +977,8 @@ export class HttpProxyHandler {
                     this.runtimeStats.circuitBreakerRejects++;
                     return null;
                 }
-                const up = await this.loadFromUpstream(req, url, bridgeTarget, id);
+                const up = await this.loadFromUpstream(req, url, bridgeTarget, id, deadline);
+                sent.set(`${bridgeTarget.id}\n${id}`, up);
                 return up.data;
             }, { durationToleranceMs: this.config.remapping.bridgeDurationToleranceMs });
 
@@ -1066,7 +1076,7 @@ export class HttpProxyHandler {
         };
         let attempt = 0;
 
-        while (attempt < maxDepth) {
+        while (attempt < maxDepth && performance.now() < deadline) {
             attempt++;
             let resultData: LavalinkLoadResult | null = null;
             let attemptSucceeded = false;
@@ -1083,7 +1093,7 @@ export class HttpProxyHandler {
                     originalIdentifier: rawIdentifier,
                     attempt,
                     lastError: failure.message,
-                }, attemptTimeoutMs);
+                }, Math.min(attemptTimeoutMs ?? this.config.eventHub.defaultTimeoutMs, Math.max(1, deadline - performance.now())));
             } else if (isInProcess && handlerName) {
                 resultData = await this.router.transformers.executeFallbackFunction(handlerName, currentIdentifier, {
                     rawIdentifier,
@@ -1098,7 +1108,10 @@ export class HttpProxyHandler {
                 };
                 this.runtimeStats.circuitBreakerRejects++;
             } else {
-                const upstream = await this.loadFromUpstream(req, url, targetNode, currentIdentifier);
+                // The bridge may already have asked exactly this; its answer stands.
+                const upstream = sent.get(`${targetNode.id}\n${currentIdentifier}`) ??
+                    await this.loadFromUpstream(req, url, targetNode, currentIdentifier, deadline);
+                sent.set(`${targetNode.id}\n${currentIdentifier}`, upstream);
                 resultData = upstream.data;
                 lastHttpStatus = upstream.status;
                 failure = upstream.failure;
@@ -1151,6 +1164,9 @@ export class HttpProxyHandler {
                 };
                 lastHttpStatus = 502;
             }
+
+            if (resultData?.loadType === "empty") sawEmpty = true;
+            else if (resultData?.loadType === "error" || (!resultData && !isEventHub && !isInProcess)) sawFailure = true;
 
             const attemptDuration = Math.round(performance.now() - attemptStart);
             cascadeAttempts.push({
@@ -1264,7 +1280,12 @@ export class HttpProxyHandler {
             }
 
             lastResponseData = resultData;
-            const fallback = await this.router.getNextFallback(currentIdentifier, failure, usedRuleNames);
+            // A rule that would ask a node the same thing again is passed over.
+            let fallback = await this.beforeDeadline(this.router.getNextFallback(currentIdentifier, failure, usedRuleNames), deadline);
+            while (fallback && !fallback.isEventHub && !fallback.isInProcess && sent.has(`${fallback.targetNode.id}\n${fallback.nextIdentifier}`)) {
+                usedRuleNames.add(fallback.rule.name);
+                fallback = await this.beforeDeadline(this.router.getNextFallback(currentIdentifier, failure, usedRuleNames), deadline);
+            }
             if (!fallback) {
                 if (this.config.logging.logFallbacks) {
                     console.log(`[${formatTimestamp()}] [Proxy:Fallback:End] No more fallback rules match for "${currentIdentifier}" (attempts: ${attempt})`);
@@ -1307,6 +1328,8 @@ export class HttpProxyHandler {
             error: failure.message || `Proxy failed after ${attempt} attempts`,
         });
 
+        // "Nobody has it" is an answer, not a fault.
+        if (sawEmpty && !sawFailure) return { data: buildEmptyResult(), status: 200 };
         if (lastResponseData) return { data: lastResponseData, status: lastHttpStatus };
         return {
             data: buildErrorResult(`Proxy failed after ${attempt} attempts`, "fault", failure.message),
@@ -1318,7 +1341,8 @@ export class HttpProxyHandler {
         req: Request,
         originalUrl: URL,
         targetNode: UpstreamNodeConfig,
-        identifier: string
+        identifier: string,
+        deadline: number = Number.POSITIVE_INFINITY
     ): Promise<{ data: LavalinkLoadResult | null; status: number; failure: FallbackFailureContext }> {
         const upstreamUrl = this.createUpstreamUrl(targetNode, "/v4/loadtracks");
         upstreamUrl.searchParams.set("identifier", identifier);
@@ -1326,7 +1350,8 @@ export class HttpProxyHandler {
             if (key !== "identifier") upstreamUrl.searchParams.set(key, value);
         });
 
-        const timeoutMs = targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 3500;
+        const nodeTimeoutMs = targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 3500;
+        const timeoutMs = Math.max(1, Math.min(nodeTimeoutMs, Math.ceil(deadline - performance.now())));
         const maxBytes = this.config.server.maxLoadResultBytes ?? 8 * 1024 * 1024;
         try {
             const response = await fetch(upstreamUrl, {
@@ -1377,8 +1402,9 @@ export class HttpProxyHandler {
         } catch (error) {
             this.runtimeStats.upstreamFailures++;
             const isTimeout = error instanceof DOMException && error.name === "TimeoutError";
-            const outcome = isTimeout ? "timeout" : error instanceof ResponseTooLargeError ? "ok" : "node";
-            this.recordOutcome(targetNode, identifier, outcome);
+            // A call cut short by the request's deadline says nothing about the node.
+            if (isTimeout && timeoutMs < nodeTimeoutMs) this.releaseProbe(targetNode, identifier);
+            else this.recordOutcome(targetNode, identifier, isTimeout ? "timeout" : error instanceof ResponseTooLargeError ? "ok" : "node");
             if (isTimeout) this.runtimeStats.upstreamTimeouts++;
             const message = `${isTimeout ? "Timeout" : "Connection failure"} to ${targetNode.id}: ${error instanceof Error ? error.message : error}`;
             return {
@@ -1465,6 +1491,28 @@ export class HttpProxyHandler {
 
     private circuitKey(node: UpstreamNodeConfig): string {
         return node.id || node.url;
+    }
+
+    private releaseProbe(node: UpstreamNodeConfig, identifier: string): void {
+        for (const key of [this.circuitKey(node), this.sourceCircuitKey(node, identifier)]) {
+            const state = this.circuits.get(key);
+            if (state) state.halfOpenProbe = false;
+        }
+    }
+
+    /** The promise's value, or null once the request's deadline has passed. */
+    private async beforeDeadline<T>(work: Promise<T>, deadline: number): Promise<T | null> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                work,
+                new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()));
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** What a timeout is counted against: the search prefix or the link's host. */
