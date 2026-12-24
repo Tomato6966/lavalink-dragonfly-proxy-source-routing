@@ -42,7 +42,7 @@ To avoid duplicate entries for identical songs requested via different formats, 
    - `spotify:track:4cOdK2wGLETKBW3PvgPWqT` and `https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz` map to the exact same canonical key:
      `spotify:track:4cOdK2wGLETKBW3PvgPWqT`.
 2. **Search Queries**:
-   - Query string is unicode-normalized (NFKC), lowercased, and stripped of punctuation while preserving source prefixes (`ytsearch:`, `dzsearch:`, `scsearch:`).
+   - Query string is unicode-normalized (NFKC), lowercased, and stripped of word separators and sentence punctuation (symbols such as `C++`/`C#`, punctuation inside words and combining marks stay) while preserving source prefixes (`ytsearch:`, `dzsearch:`, `scsearch:`).
    - E.g. `ytsearch:  Ed   Sheeran - Shape of You!! ` -> `ytsearch:ed sheeran shape of you`.
 3. **Encoding Scope Isolation**:
    - Keys are hashed with sha256 including the upstream node's `encodingScope` (e.g. `lavalink-main` vs `nodelink`) to ensure that encoded track bytes from one node format never conflict with an incompatible node.

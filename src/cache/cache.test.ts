@@ -144,3 +144,27 @@ describe("only real Spotify identifiers get a Spotify key", () => {
         expect((manager as any).lruIndexKey).toStartWith("test:v4:");
     });
 });
+
+describe("search keys keep what changes the meaning", () => {
+    const key = (query: string) => canonicalizeCacheIdentifier("search", `ytsearch:${query}`);
+
+    it("tells apart queries that differ in symbols, inner punctuation or vowel signs", () => {
+        for (const [left, right] of [
+            ["C++", "C#"],
+            ["C++", "C"],
+            ["!!!", "???"],
+            ["कम", "काम"],
+            ["P!nk", "Pnk"],
+            ["-ing", "ing"],
+            ["$uicideboy$", "uicideboy"],
+        ]) {
+            expect(key(left!)).not.toBe(key(right!));
+        }
+    });
+
+    it("still collapses case, spacing and sentence punctuation", () => {
+        expect(key("  Hello,   WORLD! ")).toBe("ytsearch:hello world");
+        expect(key("Adele - Hello (Live)")).toBe(key("adele hello live"));
+        expect(key('"Who are you?"')).toBe(key("who are you"));
+    });
+});
