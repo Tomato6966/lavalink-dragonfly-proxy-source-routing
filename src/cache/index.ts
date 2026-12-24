@@ -3,6 +3,9 @@ import { Redis } from "ioredis";
 import type { DragonflyCacheConfig, LearnedRoute } from "../types";
 import { canonicalizeSpotifyIdentifier } from "../resolvers";
 
+/** Raise when stored entries must no longer be read: a changed key or a changed meaning of the value. */
+const KEY_VERSION = "v4";
+
 export interface CacheStats {
     hits: number;
     memoryHits: number;
@@ -188,16 +191,16 @@ export class DragonflyCacheManager {
 
     private formatKey(subCategory: string, identifier: string, namespace = ""): string {
         const canonical = canonicalizeCacheIdentifier(subCategory, identifier);
-        return `${this.config.keyPrefix}:v3:${subCategory}:${this.digest(`${namespace}\u0000${canonical}`)}`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:${subCategory}:${this.digest(`${namespace}\u0000${canonical}`)}`;
     }
 
     private formatLearnedRouteKey(identifier: string, namespace = ""): string {
         const canonical = identifier.trim().normalize("NFKC");
-        return `${this.config.keyPrefix}:v3:learned_route:${this.digest(`${namespace}\u0000${canonical}`)}`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:learned_route:${this.digest(`${namespace}\u0000${canonical}`)}`;
     }
 
     private get lruIndexKey(): string {
-        return `${this.config.keyPrefix}:v3:__lru_index`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:__lru_index`;
     }
 
     private refreshMemoryStats(): void {

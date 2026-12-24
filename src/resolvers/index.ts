@@ -34,14 +34,26 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
     }
 }
 
+const SPOTIFY_HOSTS = new Set(["open.spotify.com", "play.spotify.com"]);
+const SPOTIFY_PATH = /^\/(?:intl-[a-z-]+\/)?(?:embed\/)?(?:(?:track|episode|album|artist|show|playlist)\/[a-z0-9]+|user\/[^/]+\/playlist\/[a-z0-9]+)\/?$/i;
+
 /**
  * Canonicalize Spotify URLs/URIs without a network request. Spotify IDs remain
  * case-sensitive; the resource type is retained to prevent cache collisions.
+ * `spotify-uri` reads a URL of any host, so the host and path are checked first.
  */
 export function canonicalizeSpotifyIdentifier(identifier: string): string | null {
+    let value = identifier.trim();
     try {
-        const parsed = parseSpotifyUri(identifier.trim());
-        return parsed.toURI();
+        if (!value.startsWith("spotify:")) {
+            const url = new URL(value);
+            if (!/^https?:$/.test(url.protocol) || !SPOTIFY_HOSTS.has(url.hostname) || !SPOTIFY_PATH.test(url.pathname)) {
+                return null;
+            }
+            // Without the query, and without a trailing slash, which the parser reads as another resource type.
+            value = url.origin + url.pathname.replace(/\/$/, "");
+        }
+        return parseSpotifyUri(value).toURI();
     } catch {
         return null;
     }
