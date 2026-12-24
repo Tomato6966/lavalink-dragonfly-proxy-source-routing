@@ -29,7 +29,9 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `MEMORY_CACHE_TTL` | `604800` | Lifespan in L1 cache (7 days = 604,800s) |
 | `MAX_CACHED_ENTRIES` | `100000` | Max entries in L2 Dragonfly Cache (100k tracks) |
 | `TRACK_TTL` | `2678400` | Dragonfly track TTL (31 days = 2,678,400s) |
-| `SEARCH_TTL` | `2678400` | Dragonfly search query TTL (31 days) |
+| `SEARCH_TTL` | `86400` | Dragonfly search query TTL (24 hours) |
+| `FALLBACK_TTL` | `600` | TTL of a result from a fallback source (10 minutes) |
+| `PLAYLIST_TTL` | `21600` | TTL of playlists, albums and mixes (6 hours) |
 | `LYRICS_TTL` | `604800` | Lyrics cache TTL (7 days) |
 | `DRAGONFLY_ENABLED` | `true` | Enables or disables Dragonfly backend |
 | `DRAGONFLY_URL` | `redis://127.0.0.1:6666` | Dragonfly connection URL |

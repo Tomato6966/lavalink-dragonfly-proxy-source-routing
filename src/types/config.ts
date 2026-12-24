@@ -99,6 +99,10 @@ export interface DragonflyCacheConfig {
     searchTtlSeconds: number;
     trackTtlSeconds: number;
     lyricsTtlSeconds: number;
+    /** Life of a result that came from a fallback source (default 600). */
+    fallbackTtlSeconds?: number;
+    /** Life of a playlist, album or mix (default 21600). */
+    playlistTtlSeconds?: number;
     maxCachedEntries: number; // Maximum number of entries tracked in cache (0 = unlimited)
     commandTimeoutMs?: number;
     /** Longest a request waits for a cache read (default 200). */

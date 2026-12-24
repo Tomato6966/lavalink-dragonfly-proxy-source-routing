@@ -206,8 +206,14 @@ export const config: LavalinkProxyConfig = {
         // Key prefix used in Redis to isolate proxy data (default: "mivator:lavalink")
         keyPrefix: process.env.DRAGONFLY_KEY_PREFIX || "mivator:lavalink",
 
-        // Time-To-Live in seconds for search query results (default: 2,678,400s = 31 days)
-        searchTtlSeconds: Number(process.env.SEARCH_TTL || 2678400),
+        // Time-To-Live in seconds for search query results (default: 86,400s = 24 hours)
+        searchTtlSeconds: Number(process.env.SEARCH_TTL || 86400),
+
+        // Time-To-Live in seconds for a result from a fallback source, so a recovered source is used again (default: 10 minutes)
+        fallbackTtlSeconds: Number(process.env.FALLBACK_TTL || 600),
+
+        // Time-To-Live in seconds for playlists, albums and mixes, which change (default: 6 hours)
+        playlistTtlSeconds: Number(process.env.PLAYLIST_TTL || 21600),
 
         // Time-To-Live in seconds for resolved track metadata and decoded tokens (default: 31 days)
         trackTtlSeconds: Number(process.env.TRACK_TTL || 2678400),
