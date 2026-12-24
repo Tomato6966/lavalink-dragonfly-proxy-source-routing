@@ -302,6 +302,9 @@ export const config: LavalinkProxyConfig = {
          */
         deezerYtmBridgeEnabled: process.env.DEEZER_YTM_BRIDGE_ENABLED !== "false",
 
+        // How far a Deezer track's length may differ and still count as the same song (default: 5,000ms)
+        bridgeDurationToleranceMs: Number(process.env.BRIDGE_DURATION_TOLERANCE_MS || 5000),
+
         /**
          * 🎭 [SOURCE MASKING / "SOURCE ILLUSION"]
          * Replaces `track.info.sourceName` to match the client's original requested source (e.g. "deezer" or "spotify"),

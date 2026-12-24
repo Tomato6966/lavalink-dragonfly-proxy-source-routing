@@ -80,6 +80,8 @@ export interface RemappingConfig {
     searchReRankingEnabled?: boolean;
     maskSourceToRequested?: boolean;
     deezerYtmBridgeEnabled?: boolean;
+    /** How far a Deezer track's length may differ and still be the same song (default 5000). */
+    bridgeDurationToleranceMs?: number;
     preRequest: PreRequestRule[];
     postRequestOnFail: PostRequestOnFailRule[];
 }
