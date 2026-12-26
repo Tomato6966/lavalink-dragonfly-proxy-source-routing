@@ -5,7 +5,8 @@ import type { EventHubManager } from "../eventHub";
 import { buildEmptyResult, buildErrorResult } from "../builders";
 import { isLavalinkLoadResult, isPlayableLoadResult } from "../validation/lavalink";
 import { optimizeSearchOrder } from "../transformers";
-import { resolveYtmToDeezerBridge, applySourceMasking } from "../resolvers";
+import { resolveYtmToDeezerBridge, applySourceMasking, extractRequestedSource } from "../resolvers";
+import { SourceStats, sourceOf } from "./sourceStats";
 
 function formatTimestamp(): string {
     const date = new Date();
@@ -25,6 +26,11 @@ interface CircuitState {
     halfOpenProbe: boolean;
 }
 
+/** Source breakers are keyed by what a caller sends, so their number is bounded. */
+const MAX_CIRCUITS = 200;
+
+class ResponseTooLargeError extends Error {}
+
 interface RuntimeStats {
     coalescedRequests: number;
     rejectedRequests: number;
@@ -43,6 +49,7 @@ export class HttpProxyHandler {
     private readonly inFlightLoads = new Map<string, Promise<ProxyResult>>();
     private readonly inFlightDirectPlaybacks = new Map<string, Promise<{ result: LavalinkLoadResult | null; cacheStatus: "HIT" | "MISS"; httpStatus: number }>>();
     private readonly circuits = new Map<string, CircuitState>();
+    private readonly sourceStats = new SourceStats();
     private readonly traces: RoutingTrace[] = [];
     private readonly runtimeStats: RuntimeStats = {
         coalescedRequests: 0,
@@ -247,10 +254,14 @@ export class HttpProxyHandler {
 
     private healthSnapshot() {
         const cacheReady = !this.config.dragonfly.enabled || this.cache.isConnected;
+        const node = this.nodePool.getHealthSnapshot()[this.nodePool.getDefaultNode().id];
+        // The last probe counts, not only the failure threshold.
+        const nodeReady = node ? node.isHealthy && !node.error : true;
         return {
-            status: cacheReady ? "ok" : "degraded",
+            status: cacheReady && nodeReady ? "ok" : "degraded",
             ready: true,
             cacheReady,
+            nodeReady,
             uptimeSeconds: Math.floor((Date.now() - this.startTime) / 1000),
         };
     }
@@ -267,6 +278,7 @@ export class HttpProxyHandler {
             connectedEventHubClients: this.eventHub.connectedClientCount,
             configuredUpstreams: Object.keys(this.config.upstreams),
             circuitBreakers: this.circuitSnapshot(),
+            sources: this.sourceStats.snapshot(),
             remappingEnabled: this.config.remapping.enabled,
         };
     }
@@ -295,8 +307,11 @@ export class HttpProxyHandler {
                 primaryPlaybackNode: this.config.server.primaryPlaybackNode || "default",
                 playerRouting: this.config.server.playerRouting || [],
                 upstreamRequestTimeoutMs: this.config.server.upstreamRequestTimeoutMs,
+                forwardTimeoutMs: this.forwardTimeoutMs(),
                 maxLoadResultBytes: this.config.server.maxLoadResultBytes,
                 maxInFlightRequests: this.config.server.maxInFlightRequests,
+                searchBudgetMs: this.config.server.searchBudgetMs ?? 6000,
+                linkBudgetMs: this.config.server.linkBudgetMs ?? 8000,
             },
             dragonfly: {
                 enabled: this.config.dragonfly.enabled,
@@ -305,6 +320,8 @@ export class HttpProxyHandler {
                 searchTtlSeconds: this.config.dragonfly.searchTtlSeconds,
                 trackTtlSeconds: this.config.dragonfly.trackTtlSeconds,
                 lyricsTtlSeconds: this.config.dragonfly.lyricsTtlSeconds,
+                fallbackTtlSeconds: this.config.dragonfly.fallbackTtlSeconds ?? 600,
+                playlistTtlSeconds: this.config.dragonfly.playlistTtlSeconds ?? 21_600,
                 fuzzySearchEnabled: this.config.dragonfly.fuzzySearchEnabled,
                 fuzzySearchThreshold: this.config.dragonfly.fuzzySearchThreshold,
                 maxCachedEntries: this.config.dragonfly.maxCachedEntries,
@@ -405,10 +422,17 @@ export class HttpProxyHandler {
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([key, value]) => `${key}=${value}`)
             .join("&");
+        const identifier = url.searchParams.get("identifier");
+        const measure = (result: ProxyResult) => {
+            const kind = result.headers?.["X-Proxy-Cache"] === "HIT" ? "hit" : "miss";
+            if (identifier) this.sourceStats.latency(identifier, kind, performance.now() - requestStartedAt);
+        };
         const existing = this.inFlightLoads.get(cacheKey);
         if (existing) {
             this.runtimeStats.coalescedRequests++;
             const result = await existing;
+            measure(result);
+            if (identifier) this.recordCoalescedTrace(identifier, result, requestStartedAt);
             return { ...result, headers: { ...result.headers, "X-Proxy-Coalesced": "HIT" } };
         }
 
@@ -425,10 +449,30 @@ export class HttpProxyHandler {
         const promise = this.resolveLoadTracks(req, url, requestStartedAt);
         this.inFlightLoads.set(cacheKey, promise);
         try {
-            return await promise;
+            const result = await promise;
+            measure(result);
+            return result;
         } finally {
             if (this.inFlightLoads.get(cacheKey) === promise) this.inFlightLoads.delete(cacheKey);
         }
+    }
+
+    private recordCoalescedTrace(identifier: string, result: ProxyResult, requestStartedAt: number): void {
+        this.recordTrace({
+            id: crypto.randomUUID(),
+            timestamp: Date.now(),
+            rawIdentifier: identifier,
+            finalIdentifier: identifier,
+            category: classifyIdentifier(identifier),
+            cacheStatus: "COALESCED",
+            appliedRules: [],
+            attempts: [],
+            finalTarget: "coalesced",
+            success: result.status < 400,
+            status: result.status,
+            durationMs: Math.round(performance.now() - requestStartedAt),
+            resultSummary: this.summarizeLoadResult(result.data as LavalinkLoadResult),
+        });
     }
 
     private async handlePrefetch(req: Request, requestStartedAt: number): Promise<Response> {
@@ -489,6 +533,7 @@ export class HttpProxyHandler {
                         Authorization: node.password || this.config.server.password,
                         Accept: "application/json",
                     },
+                    redirect: "manual",
                     signal: AbortSignal.timeout(timeoutMs),
                 });
                 if (res.ok) {
@@ -644,7 +689,8 @@ export class HttpProxyHandler {
                 method: "POST",
                 headers,
                 body: JSON.stringify(missTracks),
-                signal: AbortSignal.timeout(this.config.server.upstreamRequestTimeoutMs ?? 5000),
+                redirect: "manual",
+                signal: AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             if (response.ok) {
@@ -681,9 +727,10 @@ export class HttpProxyHandler {
                 : null;
         }
         if (loadResult.loadType === "playlist") {
-            return loadResult.data?.tracks?.length > 0 && loadResult.data.tracks[0].encoded
-                ? loadResult.data.tracks[0]
-                : null;
+            // The track the link points at, e.g. the video of `watch?v=…&list=…`.
+            const tracks = loadResult.data?.tracks ?? [];
+            const track = tracks[loadResult.data?.info?.selectedTrack ?? -1] ?? tracks[0];
+            return track?.encoded ? track : null;
         }
         return null;
     }
@@ -752,6 +799,8 @@ export class HttpProxyHandler {
                     if (playableTrack) {
                         resolvedTrackEncoded = playableTrack.encoded;
                         body.track.encoded = playableTrack.encoded;
+                        // Lavalink refuses a track that carries both.
+                        delete body.track.identifier;
                         cacheStatus = loadResult.cacheStatus;
                         if (!body.track.userData && playableTrack.userData) {
                             body.track.userData = playableTrack.userData;
@@ -812,7 +861,8 @@ export class HttpProxyHandler {
                 method: req.method,
                 headers,
                 body: bodyText,
-                signal: AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),
+                redirect: "manual",
+                signal: AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             const responseHeaders = new Headers(response.headers);
@@ -837,6 +887,13 @@ export class HttpProxyHandler {
         const cascadeAttempts: CascadeAttemptTrace[] = [];
         const playbackEncodingScope = this.encodingScope(this.nodePool.getDefaultNode());
         const rawCategory = classifyIdentifier(rawIdentifier);
+        // One limit for everything this request asks for: the client stops waiting at its own.
+        const deadline = requestStartedAt + (rawCategory === "search"
+            ? this.config.server.searchBudgetMs ?? 6000
+            : this.config.server.linkBudgetMs ?? 8000);
+        const sent = new Map<string, Awaited<ReturnType<HttpProxyHandler["loadFromUpstream"]>>>();
+        let sawEmpty = false;
+        let sawFailure = false;
 
         const initialCached = await this.cache.get(rawCategory, rawIdentifier, playbackEncodingScope) as LavalinkLoadResult | null;
         if (initialCached && this.isValidLoadResult(initialCached)) {
@@ -884,7 +941,7 @@ export class HttpProxyHandler {
                 if (this.config.logging.logHits) {
                     console.log(`[${formatTimestamp()}] [Proxy:Cache:HIT:Remapped] ${preResult.cacheCategory} "${currentIdentifier}" (for "${rawIdentifier}") (${took}ms)`);
                 }
-                await this.cache.set(rawCategory, rawIdentifier, remappedCached, undefined, playbackEncodingScope);
+                await this.cache.set(rawCategory, rawIdentifier, remappedCached, this.resultTtl(remappedCached, false), playbackEncodingScope);
                 this.recordTrace({
                     id: traceId,
                     timestamp: Date.now(),
@@ -950,30 +1007,31 @@ export class HttpProxyHandler {
             const bridgeStart = performance.now();
             const bridgeTarget = this.nodePool.getDefaultNode();
             const bridge = await resolveYtmToDeezerBridge(rawIdentifier, async (id) => {
-                const up = await this.loadFromUpstream(req, url, bridgeTarget, id);
+                if (!this.canAttempt(bridgeTarget, id)) {
+                    this.runtimeStats.circuitBreakerRejects++;
+                    return null;
+                }
+                const up = await this.loadFromUpstream(req, url, bridgeTarget, id, deadline);
+                sent.set(`${bridgeTarget.id}\n${id}`, up);
                 return up.data;
-            });
+            }, { durationToleranceMs: this.config.remapping.bridgeDurationToleranceMs });
 
             if (bridge.success && bridge.result && this.isValidLoadResult(bridge.result)) {
+                if (bridge.finalTarget !== "deezer") this.sourceStats.count(rawIdentifier, "fallbacks");
                 let resultData = bridge.result;
                 const totalDuration = Math.round(performance.now() - requestStartedAt);
                 const bridgeDuration = Math.round(performance.now() - bridgeStart);
-
-                // Re-ranking
-                if (this.config.remapping.searchReRankingEnabled !== false && (resultData.loadType === "search" || resultData.loadType === "playlist")) {
-                    const reRank = optimizeSearchOrder(rawIdentifier, resultData);
-                    if (reRank.reOrdered) resultData = reRank.result;
-                }
 
                 // Source Masking ("Source Illusion")
                 const maskEnabled = this.config.remapping.maskSourceToRequested !== false;
                 resultData = applySourceMasking(resultData, rawIdentifier, maskEnabled);
 
-                // Cache both raw and intermediate identifiers
+                // Cache the raw identifier, and the targeted Deezer query only if Deezer answered it
+                const ttl = this.resultTtl(resultData, bridge.finalTarget !== "deezer");
                 await Promise.all([
-                    this.cache.set(rawCategory, rawIdentifier, resultData, undefined, playbackEncodingScope),
-                    bridge.intermediateQuery
-                        ? this.cache.set(classifyIdentifier(bridge.intermediateQuery), bridge.intermediateQuery, resultData, undefined, playbackEncodingScope)
+                    this.cache.set(rawCategory, rawIdentifier, resultData, ttl, playbackEncodingScope),
+                    bridge.finalTarget === "deezer" && bridge.intermediateQuery && this.sameMasking(rawIdentifier, bridge.intermediateQuery)
+                        ? this.cache.set(classifyIdentifier(bridge.intermediateQuery), bridge.intermediateQuery, resultData, ttl, playbackEncodingScope)
                         : Promise.resolve(),
                 ]);
 
@@ -1053,7 +1111,7 @@ export class HttpProxyHandler {
         };
         let attempt = 0;
 
-        while (attempt < maxDepth) {
+        while (attempt < maxDepth && performance.now() < deadline) {
             attempt++;
             let resultData: LavalinkLoadResult | null = null;
             let attemptSucceeded = false;
@@ -1070,13 +1128,13 @@ export class HttpProxyHandler {
                     originalIdentifier: rawIdentifier,
                     attempt,
                     lastError: failure.message,
-                }, attemptTimeoutMs);
+                }, Math.min(attemptTimeoutMs ?? this.config.eventHub.defaultTimeoutMs, Math.max(1, deadline - performance.now())));
             } else if (isInProcess && handlerName) {
                 resultData = await this.router.transformers.executeFallbackFunction(handlerName, currentIdentifier, {
                     rawIdentifier,
                     attempt,
                 });
-            } else if (!this.canAttempt(targetNode)) {
+            } else if (!this.canAttempt(targetNode, currentIdentifier)) {
                 failure = {
                     originalIdentifier: rawIdentifier,
                     message: `Circuit breaker open for ${targetNode.id}`,
@@ -1085,7 +1143,10 @@ export class HttpProxyHandler {
                 };
                 this.runtimeStats.circuitBreakerRejects++;
             } else {
-                const upstream = await this.loadFromUpstream(req, url, targetNode, currentIdentifier);
+                // The bridge may already have asked exactly this; its answer stands.
+                const upstream = sent.get(`${targetNode.id}\n${currentIdentifier}`) ??
+                    await this.loadFromUpstream(req, url, targetNode, currentIdentifier, deadline);
+                sent.set(`${targetNode.id}\n${currentIdentifier}`, upstream);
                 resultData = upstream.data;
                 lastHttpStatus = upstream.status;
                 failure = upstream.failure;
@@ -1139,6 +1200,9 @@ export class HttpProxyHandler {
                 lastHttpStatus = 502;
             }
 
+            if (resultData?.loadType === "empty") sawEmpty = true;
+            else if (resultData?.loadType === "error" || (!resultData && !isEventHub && !isInProcess)) sawFailure = true;
+
             const attemptDuration = Math.round(performance.now() - attemptStart);
             cascadeAttempts.push({
                 attempt,
@@ -1155,9 +1219,11 @@ export class HttpProxyHandler {
                 // Mid-Request Search Algorithm Optimization (re-rank cover/tribute/remix noise)
                 if (
                     this.config.remapping.searchReRankingEnabled !== false &&
-                    (resultData.loadType === "search" || resultData.loadType === "playlist")
+                    resultData.loadType === "search"
                 ) {
-                    const reRank = optimizeSearchOrder(rawIdentifier, resultData);
+                    // A link that fell back to a search is ranked against that search, not its address.
+                    const rankQuery = classifyIdentifier(rawIdentifier) === "search" ? rawIdentifier : currentIdentifier;
+                    const reRank = optimizeSearchOrder(rankQuery, resultData);
                     if (reRank.reOrdered) {
                         resultData = reRank.result;
                         if (reRank.topTrackChanged && this.config.logging.logRoutes) {
@@ -1172,14 +1238,18 @@ export class HttpProxyHandler {
                 resultData = applySourceMasking(resultData, rawIdentifier, maskEnabled);
 
                 const currentCategory = classifyIdentifier(currentIdentifier);
+                const isFallback = usedRuleNames.size > 0 ||
+                    (usedLearnedFastPath && currentIdentifier !== preResult.transformedIdentifier);
+                const ttl = this.resultTtl(resultData, isFallback);
                 await Promise.all([
-                    this.cache.set(currentCategory, currentIdentifier, resultData, undefined, playbackEncodingScope),
-                    rawIdentifier === currentIdentifier
+                    this.cache.set(rawCategory, rawIdentifier, resultData, ttl, playbackEncodingScope),
+                    // A fallback is kept only for the request that needed it.
+                    rawIdentifier === currentIdentifier || isFallback || !this.sameMasking(rawIdentifier, currentIdentifier)
                         ? Promise.resolve()
-                        : this.cache.set(rawCategory, rawIdentifier, resultData, undefined, playbackEncodingScope),
+                        : this.cache.set(currentCategory, currentIdentifier, resultData, ttl, playbackEncodingScope),
                 ]);
 
-                if (this.config.remapping.routeLearning !== false && (attempt > 1 || preResult.isRemapped || usedLearnedFastPath)) {
+                if (this.config.remapping.routeLearning !== false && !usedLearnedFastPath && (attempt > 1 || preResult.isRemapped)) {
                     const targetNodeName = Object.keys(this.config.upstreams).find(
                         (name) => this.config.upstreams[name] === targetNode || this.config.upstreams[name].url === targetNode.url
                     ) ?? "default";
@@ -1193,7 +1263,7 @@ export class HttpProxyHandler {
                         encodingScope: attemptEncodingScope,
                         learnedAt: Date.now(),
                         attemptsSaved: Math.max(1, attempt - 1),
-                    }, this.config.remapping.routeLearningTtlSeconds ?? 1800, playbackEncodingScope);
+                    }, Math.min(this.config.remapping.routeLearningTtlSeconds ?? 1800, ttl ?? Number.MAX_SAFE_INTEGER), playbackEncodingScope);
                 }
 
                 const totalDuration = Math.round(performance.now() - requestStartedAt);
@@ -1245,7 +1315,12 @@ export class HttpProxyHandler {
             }
 
             lastResponseData = resultData;
-            const fallback = await this.router.getNextFallback(currentIdentifier, failure, usedRuleNames);
+            // A rule that would ask a node the same thing again is passed over.
+            let fallback = await this.beforeDeadline(this.router.getNextFallback(currentIdentifier, failure, usedRuleNames), deadline);
+            while (fallback && !fallback.isEventHub && !fallback.isInProcess && sent.has(`${fallback.targetNode.id}\n${fallback.nextIdentifier}`)) {
+                usedRuleNames.add(fallback.rule.name);
+                fallback = await this.beforeDeadline(this.router.getNextFallback(currentIdentifier, failure, usedRuleNames), deadline);
+            }
             if (!fallback) {
                 if (this.config.logging.logFallbacks) {
                     console.log(`[${formatTimestamp()}] [Proxy:Fallback:End] No more fallback rules match for "${currentIdentifier}" (attempts: ${attempt})`);
@@ -1259,6 +1334,7 @@ export class HttpProxyHandler {
             }
 
             usedRuleNames.add(fallback.rule.name);
+            this.sourceStats.count(rawIdentifier, "fallbacks");
             currentIdentifier = fallback.nextIdentifier;
             targetNode = fallback.targetNode;
             isEventHub = fallback.isEventHub;
@@ -1283,11 +1359,13 @@ export class HttpProxyHandler {
             attempts: cascadeAttempts,
             finalTarget: finalTargetName,
             success: false,
-            status: lastHttpStatus || 502,
+            status: sawEmpty && !sawFailure ? 200 : lastHttpStatus || 502,
             durationMs: totalDuration,
             error: failure.message || `Proxy failed after ${attempt} attempts`,
         });
 
+        // "Nobody has it" is an answer, not a fault.
+        if (sawEmpty && !sawFailure) return { data: buildEmptyResult(), status: 200 };
         if (lastResponseData) return { data: lastResponseData, status: lastHttpStatus };
         return {
             data: buildErrorResult(`Proxy failed after ${attempt} attempts`, "fault", failure.message),
@@ -1299,7 +1377,8 @@ export class HttpProxyHandler {
         req: Request,
         originalUrl: URL,
         targetNode: UpstreamNodeConfig,
-        identifier: string
+        identifier: string,
+        deadline: number = Number.POSITIVE_INFINITY
     ): Promise<{ data: LavalinkLoadResult | null; status: number; failure: FallbackFailureContext }> {
         const upstreamUrl = this.createUpstreamUrl(targetNode, "/v4/loadtracks");
         upstreamUrl.searchParams.set("identifier", identifier);
@@ -1307,7 +1386,8 @@ export class HttpProxyHandler {
             if (key !== "identifier") upstreamUrl.searchParams.set(key, value);
         });
 
-        const timeoutMs = targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 3500;
+        const nodeTimeoutMs = targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 3500;
+        const timeoutMs = Math.max(1, Math.min(nodeTimeoutMs, Math.ceil(deadline - performance.now())));
         const maxBytes = this.config.server.maxLoadResultBytes ?? 8 * 1024 * 1024;
         try {
             const response = await fetch(upstreamUrl, {
@@ -1318,6 +1398,7 @@ export class HttpProxyHandler {
                     "Accept-Encoding": "identity",
                     "User-Agent": req.headers.get("user-agent") || "LavalinkDragonflyProxy/2",
                 },
+                redirect: "manual",
                 signal: AbortSignal.timeout(timeoutMs),
             });
             const responseText = await this.readBoundedText(response, maxBytes);
@@ -1331,12 +1412,11 @@ export class HttpProxyHandler {
                 invalidPayload = true;
             }
 
-            if (invalidPayload || response.status >= 500 || response.status === 408 || response.status === 429) {
-                this.recordNodeFailure(targetNode);
-                this.runtimeStats.upstreamFailures++;
-            } else {
-                this.recordNodeSuccess(targetNode);
-            }
+            // An unreadable answer to a good status is the node's fault; a 4xx is about the request.
+            const nodeFailed = response.status >= 500 || (invalidPayload && response.ok);
+            const slow = response.status === 408;
+            this.recordOutcome(targetNode, identifier, nodeFailed ? "node" : slow ? "timeout" : "ok");
+            if (invalidPayload || nodeFailed || slow || response.status === 429) this.runtimeStats.upstreamFailures++;
 
             const message = invalidPayload
                 ? `Invalid Lavalink load result from ${targetNode.id}`
@@ -1356,10 +1436,15 @@ export class HttpProxyHandler {
                 },
             };
         } catch (error) {
-            this.recordNodeFailure(targetNode);
             this.runtimeStats.upstreamFailures++;
             const isTimeout = error instanceof DOMException && error.name === "TimeoutError";
-            if (isTimeout) this.runtimeStats.upstreamTimeouts++;
+            // A call cut short by the request's deadline says nothing about the node.
+            if (isTimeout && timeoutMs < nodeTimeoutMs) this.releaseProbe(targetNode, identifier);
+            else this.recordOutcome(targetNode, identifier, isTimeout ? "timeout" : error instanceof ResponseTooLargeError ? "ok" : "node");
+            if (isTimeout) {
+                this.runtimeStats.upstreamTimeouts++;
+                this.sourceStats.count(identifier, "timeouts");
+            }
             const message = `${isTimeout ? "Timeout" : "Connection failure"} to ${targetNode.id}: ${error instanceof Error ? error.message : error}`;
             return {
                 data: null,
@@ -1376,7 +1461,7 @@ export class HttpProxyHandler {
 
     private async readBoundedText(response: Response, maxBytes: number): Promise<string> {
         const declaredLength = Number(response.headers.get("content-length") || 0);
-        if (declaredLength > maxBytes) throw new Error(`upstream response exceeds ${maxBytes} bytes`);
+        if (declaredLength > maxBytes) throw new ResponseTooLargeError(`upstream response exceeds ${maxBytes} bytes`);
         if (!response.body) return "";
 
         const reader = response.body.getReader();
@@ -1389,11 +1474,31 @@ export class HttpProxyHandler {
             total += value.byteLength;
             if (total > maxBytes) {
                 await reader.cancel("response too large");
-                throw new Error(`upstream response exceeds ${maxBytes} bytes`);
+                throw new ResponseTooLargeError(`upstream response exceeds ${maxBytes} bytes`);
             }
             text += decoder.decode(value, { stream: true });
         }
         return text + decoder.decode();
+    }
+
+    /**
+     * How long a result may be served. A fallback stands in for a source that failed just now, and a
+     * playlist changes; neither keeps the long default (undefined).
+     */
+    private resultTtl(result: LavalinkLoadResult, isFallback: boolean): number | undefined {
+        if (isFallback) return this.config.dragonfly.fallbackTtlSeconds ?? 600;
+        if (result.loadType === "playlist") return this.config.dragonfly.playlistTtlSeconds ?? 21_600;
+        return undefined;
+    }
+
+    /**
+     * Whether an answer masked for `rawIdentifier` may also be stored under `otherIdentifier`: not if a
+     * later request for that one would be told it came from somewhere else.
+     */
+    private sameMasking(rawIdentifier: string, otherIdentifier: string): boolean {
+        if (this.config.remapping.maskSourceToRequested === false) return true;
+        const masked = extractRequestedSource(rawIdentifier);
+        return masked === null || masked === extractRequestedSource(otherIdentifier);
     }
 
     private isValidLoadResult(data: unknown): data is LavalinkLoadResult {
@@ -1404,30 +1509,87 @@ export class HttpProxyHandler {
         return node.encodingScope?.trim() || node.id;
     }
 
+    /**
+     * Limit for calls passed through to a node (player updates, lyrics, decoding). The load-attempt
+     * timeouts are shorter so a fallback can follow; here the client is the one waiting.
+     */
+    private forwardTimeoutMs(): number {
+        return this.config.server.forwardTimeoutMs ?? 10_000;
+    }
+
+    /**
+     * The one place that builds a URL for a node. Host, port and credentials always come from the node:
+     * the request only fills in path and query, so `//host/x` stays a path.
+     */
     private createUpstreamUrl(targetNode: UpstreamNodeConfig, path: string, search = ""): URL {
-        const base = targetNode.url.endsWith("/") ? targetNode.url : `${targetNode.url}/`;
-        return new URL(`${path.replace(/^\//, "")}${search}`, base);
+        const url = new URL(targetNode.url);
+        url.pathname = `${url.pathname.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
+        url.search = search;
+        return url;
     }
 
     private circuitKey(node: UpstreamNodeConfig): string {
         return node.id || node.url;
     }
 
-    private canAttempt(node: UpstreamNodeConfig): boolean {
-        const state = this.circuits.get(this.circuitKey(node));
-        if (!state || state.openUntil === 0) return true;
-        if (state.openUntil > Date.now()) return false;
-        if (state.halfOpenProbe) return false;
-        state.halfOpenProbe = true;
+    private releaseProbe(node: UpstreamNodeConfig, identifier: string): void {
+        for (const key of [this.circuitKey(node), this.sourceCircuitKey(node, identifier)]) {
+            const state = this.circuits.get(key);
+            if (state) state.halfOpenProbe = false;
+        }
+    }
+
+    /** The promise's value, or null once the request's deadline has passed. */
+    private async beforeDeadline<T>(work: Promise<T>, deadline: number): Promise<T | null> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                work,
+                new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()));
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    /** What a timeout is counted against: the search prefix or the link's host. */
+    private sourceCircuitKey(node: UpstreamNodeConfig, identifier: string): string {
+        return `${this.circuitKey(node)}|${sourceOf(identifier)}`;
+    }
+
+    private canAttempt(node: UpstreamNodeConfig, identifier: string): boolean {
+        const states = [this.circuitKey(node), this.sourceCircuitKey(node, identifier)]
+            .map((key) => this.circuits.get(key))
+            .filter((state): state is CircuitState => Boolean(state && state.openUntil !== 0));
+        if (states.some((state) => state.openUntil > Date.now() || state.halfOpenProbe)) return false;
+        for (const state of states) state.halfOpenProbe = true;
         return true;
     }
 
-    private recordNodeSuccess(node: UpstreamNodeConfig): void {
-        this.circuits.set(this.circuitKey(node), { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false });
+    /**
+     * "ok": the node answered, whatever it thought of the identifier. "node": no connection or a server
+     * error. "timeout": this source was too slow, which says nothing about the node's other sources.
+     */
+    private recordOutcome(node: UpstreamNodeConfig, identifier: string, outcome: "ok" | "node" | "timeout"): void {
+        const nodeKey = this.circuitKey(node);
+        const sourceKey = this.sourceCircuitKey(node, identifier);
+        if (outcome === "ok") {
+            this.circuits.set(nodeKey, { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false });
+            this.circuits.delete(sourceKey);
+        } else if (outcome === "node") {
+            this.recordCircuitFailure(node, nodeKey);
+            const source = this.circuits.get(sourceKey);
+            if (source) source.halfOpenProbe = false;
+        } else {
+            this.recordCircuitFailure(node, sourceKey);
+            // A node probe that times out has failed too; left pending it would block the node for good.
+            if (this.circuits.get(nodeKey)?.halfOpenProbe) this.recordCircuitFailure(node, nodeKey);
+        }
     }
 
-    private recordNodeFailure(node: UpstreamNodeConfig): void {
-        const key = this.circuitKey(node);
+    private recordCircuitFailure(node: UpstreamNodeConfig, key: string): void {
         const state = this.circuits.get(key) ?? { consecutiveFailures: 0, openUntil: 0, halfOpenProbe: false };
         state.consecutiveFailures++;
         const threshold = node.failureThreshold ?? 5;
@@ -1436,6 +1598,11 @@ export class HttpProxyHandler {
             state.halfOpenProbe = false;
         }
         this.circuits.set(key, state);
+        if (this.circuits.size > MAX_CIRCUITS) {
+            // Only a source breaker may be forgotten ("node|source"); a node's own stays.
+            const oldest = Array.from(this.circuits.keys()).find((candidate) => candidate.includes("|"));
+            if (oldest) this.circuits.delete(oldest);
+        }
     }
 
     private circuitSnapshot(): Record<string, { failures: number; openForMs: number }> {
@@ -1460,9 +1627,10 @@ export class HttpProxyHandler {
                 method: req.method,
                 headers,
                 body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+                redirect: "manual",
                 signal: isStreamingRoute
                     ? req.signal
-                    : AbortSignal.timeout(targetNode.requestTimeoutMs ?? this.config.server.upstreamRequestTimeoutMs ?? 10_000),
+                    : AbortSignal.timeout(this.forwardTimeoutMs()),
             });
 
             const responseHeaders = new Headers(response.headers);

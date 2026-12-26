@@ -80,6 +80,8 @@ export interface RemappingConfig {
     searchReRankingEnabled?: boolean;
     maskSourceToRequested?: boolean;
     deezerYtmBridgeEnabled?: boolean;
+    /** How far a Deezer track's length may differ and still be the same song (default 5000). */
+    bridgeDurationToleranceMs?: number;
     preRequest: PreRequestRule[];
     postRequestOnFail: PostRequestOnFailRule[];
 }
@@ -99,8 +101,14 @@ export interface DragonflyCacheConfig {
     searchTtlSeconds: number;
     trackTtlSeconds: number;
     lyricsTtlSeconds: number;
+    /** Life of a result that came from a fallback source (default 600). */
+    fallbackTtlSeconds?: number;
+    /** Life of a playlist, album or mix (default 21600). */
+    playlistTtlSeconds?: number;
     maxCachedEntries: number; // Maximum number of entries tracked in cache (0 = unlimited)
     commandTimeoutMs?: number;
+    /** Longest a request waits for a cache read (default 200). */
+    readTimeoutMs?: number;
     memoryMaxEntries?: number;
     memoryMaxBytes?: number;
     memoryTtlSeconds?: number;
@@ -122,6 +130,12 @@ export interface ProxyServerConfig {
     host: string;
     password: string;
     upstreamRequestTimeoutMs?: number;
+    /** Limit for calls passed through to a node, such as player updates (default 10000). */
+    forwardTimeoutMs?: number;
+    /** Everything one search may take, all fallbacks included (default 6000). */
+    searchBudgetMs?: number;
+    /** The same for a link or other direct identifier (default 8000). */
+    linkBudgetMs?: number;
     maxLoadResultBytes?: number;
     maxInFlightRequests?: number;
     websocketMaxQueueMessages?: number;

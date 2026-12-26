@@ -13,6 +13,9 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `PORT` | `2332` | HTTP and WebSocket listening port |
 | `HOST` | `0.0.0.0` | Bind IP address |
 | `PASSWORD` | `<passwort>` | Authorization password for bots |
+| `FORWARD_TIMEOUT_MS` | `10000` | Timeout for calls passed through to a node (player updates, lyrics, decoding) |
+| `SEARCH_BUDGET_MS` | `6000` | Everything one search may take, all fallbacks included |
+| `LINK_BUDGET_MS` | `8000` | The same for a link |
 | `MAX_IN_FLIGHT_REQUESTS` | `1000` | Maximum simultaneous in-flight load requests |
 | `MAX_LOAD_RESULT_BYTES` | `8388608` | Max response payload size (8 MB) |
 | `WS_MAX_QUEUE_MESSAGES` | `256` | Max WebSocket outbound queue buffer length |
@@ -28,13 +31,16 @@ The proxy configuration is loaded via environment variables (`.env`) and validat
 | `MEMORY_CACHE_TTL` | `604800` | Lifespan in L1 cache (7 days = 604,800s) |
 | `MAX_CACHED_ENTRIES` | `100000` | Max entries in L2 Dragonfly Cache (100k tracks) |
 | `TRACK_TTL` | `2678400` | Dragonfly track TTL (31 days = 2,678,400s) |
-| `SEARCH_TTL` | `2678400` | Dragonfly search query TTL (31 days) |
+| `SEARCH_TTL` | `86400` | Dragonfly search query TTL (24 hours) |
+| `FALLBACK_TTL` | `600` | TTL of a result from a fallback source (10 minutes) |
+| `PLAYLIST_TTL` | `21600` | TTL of playlists, albums and mixes (6 hours) |
 | `LYRICS_TTL` | `604800` | Lyrics cache TTL (7 days) |
 | `DRAGONFLY_ENABLED` | `true` | Enables or disables Dragonfly backend |
 | `DRAGONFLY_URL` | `redis://127.0.0.1:6666` | Dragonfly connection URL |
 | `DRAGONFLY_PASSWORD` | `<passwort>` | Dragonfly authentication password |
 | `DRAGONFLY_KEY_PREFIX` | `mivator:lavalink` | Redis key namespace prefix |
 | `DRAGONFLY_COMMAND_TIMEOUT_MS`| `750` | Maximum Redis command execution time (ms) |
+| `DRAGONFLY_READ_TIMEOUT_MS` | `200` | Longest a request waits for a cache read; writes are not waited for |
 | `CACHE_TTL_JITTER` | `0.05` | Random jitter percentage to prevent thundering herd |
 | `FUZZY_SEARCH_ENABLED` | `false` | Enables Levenshtein fuzzy query matching |
 | `FUZZY_SEARCH_THRESHOLD` | `0.9` | Similarity threshold for fuzzy hits (0.8 - 1.0) |

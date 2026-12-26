@@ -93,3 +93,78 @@ describe("cache key safety and fuzzy matching", () => {
         await cache.close();
     });
 });
+
+describe("only real Spotify identifiers get a Spotify key", () => {
+    const id = "4uLU6hMCjMI75M1A2tKUQC";
+    const key = (value: string) => canonicalizeCacheIdentifier("track", value);
+
+    it("keeps links of other sites apart", () => {
+        const links = [
+            "https://www.deezer.com/en/album/302127",
+            "https://www.deezer.com/en/album/999999",
+            "https://www.deezer.com/en/track/831211",
+            "https://www.deezer.com/en/track/831212",
+            "https://soundcloud.com/a/sets/one",
+            "https://soundcloud.com/a/sets/two",
+            "https://cdn.one.test/album/1.mp3",
+            "https://cdn.two.test/album/1.mp3",
+            `https://example.com/track/${id}`,
+            `https://open.spotify.com.example.com/track/${id}`,
+        ];
+        expect(links.map(key)).toEqual(links);
+        expect(links.map(key)).not.toContain(`spotify:track:${id}`);
+    });
+
+    it("still merges the spellings of one Spotify resource", () => {
+        for (const spelling of [
+            `spotify:track:${id}`,
+            `https://open.spotify.com/track/${id}?si=abc`,
+            `https://open.spotify.com/track/${id}/`,
+            `https://open.spotify.com/intl-de/track/${id}`,
+            `https://open.spotify.com/embed/track/${id}`,
+            `http://play.spotify.com/track/${id}`,
+        ]) {
+            expect(key(spelling)).toBe(`spotify:track:${id}`);
+        }
+        expect(key(`https://open.spotify.com/user/someone/playlist/${id}`)).toBe(`spotify:user:someone:playlist:${id}`);
+    });
+
+    it("writes under a new key version, so earlier colliding entries are not read", () => {
+        const manager = new DragonflyCacheManager({
+            enabled: false,
+            url: "redis://127.0.0.1:1",
+            keyPrefix: "test",
+            searchTtlSeconds: 60,
+            trackTtlSeconds: 60,
+            lyricsTtlSeconds: 60,
+            maxCachedEntries: 0,
+        });
+        expect((manager as any).formatKey("track", "x")).toStartWith("test:v4:");
+        expect((manager as any).formatLearnedRouteKey("x")).toStartWith("test:v4:");
+        expect((manager as any).lruIndexKey).toStartWith("test:v4:");
+    });
+});
+
+describe("search keys keep what changes the meaning", () => {
+    const key = (query: string) => canonicalizeCacheIdentifier("search", `ytsearch:${query}`);
+
+    it("tells apart queries that differ in symbols, inner punctuation or vowel signs", () => {
+        for (const [left, right] of [
+            ["C++", "C#"],
+            ["C++", "C"],
+            ["!!!", "???"],
+            ["कम", "काम"],
+            ["P!nk", "Pnk"],
+            ["-ing", "ing"],
+            ["$uicideboy$", "uicideboy"],
+        ]) {
+            expect(key(left!)).not.toBe(key(right!));
+        }
+    });
+
+    it("still collapses case, spacing and sentence punctuation", () => {
+        expect(key("  Hello,   WORLD! ")).toBe("ytsearch:hello world");
+        expect(key("Adele - Hello (Live)")).toBe(key("adele hello live"));
+        expect(key('"Who are you?"')).toBe(key("who are you"));
+    });
+});

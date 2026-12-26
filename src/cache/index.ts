@@ -3,6 +3,9 @@ import { Redis } from "ioredis";
 import type { DragonflyCacheConfig, LearnedRoute } from "../types";
 import { canonicalizeSpotifyIdentifier } from "../resolvers";
 
+/** Raise when stored entries must no longer be read: a changed key or a changed meaning of the value. */
+const KEY_VERSION = "v4";
+
 export interface CacheStats {
     hits: number;
     memoryHits: number;
@@ -64,11 +67,17 @@ export function normalizeSearchQuery(raw: string): { prefix: string; cleanQuery:
         text = text.slice(match[1].length);
     }
 
-    const cleanQuery = text
-        .toLocaleLowerCase("en-US")
-        .replace(/[^\p{L}\p{N}\s]/gu, "")
-        .replace(/\s+/g, " ")
-        .trim();
+    // Only punctuation that does not change what is searched for is dropped: separators between words and
+    // sentence punctuation around them. Symbols, inner punctuation and combining marks stay.
+    const words = text.toLocaleLowerCase("en-US").split(/\s+/).filter(Boolean);
+    const spoken = words.filter((word) => !/^[-–—|,.:;&]+$/.test(word));
+    const cleanQuery = (spoken.length ? spoken : words)
+        .map((word) =>
+            /[\p{L}\p{N}]/u.test(word)
+                ? word.replace(/^["'“”‘’([{¿¡]+|["'“”‘’)\]}.,;:!?]+$/g, "")
+                : word
+        )
+        .join(" ");
     return { prefix, cleanQuery };
 }
 
@@ -188,16 +197,35 @@ export class DragonflyCacheManager {
 
     private formatKey(subCategory: string, identifier: string, namespace = ""): string {
         const canonical = canonicalizeCacheIdentifier(subCategory, identifier);
-        return `${this.config.keyPrefix}:v3:${subCategory}:${this.digest(`${namespace}\u0000${canonical}`)}`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:${subCategory}:${this.digest(`${namespace}\u0000${canonical}`)}`;
     }
 
     private formatLearnedRouteKey(identifier: string, namespace = ""): string {
         const canonical = identifier.trim().normalize("NFKC");
-        return `${this.config.keyPrefix}:v3:learned_route:${this.digest(`${namespace}\u0000${canonical}`)}`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:learned_route:${this.digest(`${namespace}\u0000${canonical}`)}`;
     }
 
     private get lruIndexKey(): string {
-        return `${this.config.keyPrefix}:v3:__lru_index`;
+        return `${this.config.keyPrefix}:${KEY_VERSION}:__lru_index`;
+    }
+
+    /**
+     * A GET under its own limit, shorter than the command timeout: a request waits for it, and asking the
+     * node is better than waiting on a slow store.
+     */
+    private async read<T>(command: Promise<T>): Promise<T> {
+        const limit = this.config.readTimeoutMs ?? 200;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            return await Promise.race([
+                command,
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`read took longer than ${limit}ms`)), limit);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     private refreshMemoryStats(): void {
@@ -269,7 +297,10 @@ export class DragonflyCacheManager {
         }
 
         try {
-            const raw = await this.client.get(key);
+            // Sent together: the remaining life bounds how long the L1 copy may live.
+            const [raw, remainingMs] = await this.read(
+                Promise.all([this.client.get(key), this.client.pttl(key).catch(() => -1)])
+            );
             if (raw !== null) {
                 const bytes = Buffer.byteLength(raw, "utf8");
                 const maxEntryBytes = this.config.maxEntryBytes ?? 4 * 1024 * 1024;
@@ -280,7 +311,10 @@ export class DragonflyCacheManager {
                 }
                 const value: unknown = JSON.parse(raw);
                 this.stats.hits++;
-                this.setMemory(key, value, this.config.memoryTtlSeconds ?? 5, bytes);
+                const remaining = typeof remainingMs === "number" && remainingMs > 0
+                    ? remainingMs / 1000
+                    : this.config.memoryTtlSeconds ?? 5;
+                this.setMemory(key, value, remaining, bytes);
                 if (this.config.maxCachedEntries > 0) {
                     void this.client.zadd(this.lruIndexKey, Date.now(), key).catch(() => undefined);
                 }
@@ -324,7 +358,7 @@ export class DragonflyCacheManager {
         }
         if (!bestMatch) return null;
 
-        const raw = await this.client.get(this.formatKey("search", bestMatch.rawIdentifier, namespace));
+        const raw = await this.read(this.client.get(this.formatKey("search", bestMatch.rawIdentifier, namespace)));
         if (raw === null) {
             this.fuzzySearchIndex = this.fuzzySearchIndex.filter((entry) => entry !== bestMatch);
             this.refreshMemoryStats();
@@ -363,8 +397,13 @@ export class DragonflyCacheManager {
         }
         if (!this.isConnected || !this.client || !this.config.enabled) return;
 
+        // Not awaited: the answer is in L1 and on its way to the client.
+        void this.writeRemote(this.client, key, serialized, ttl);
+    }
+
+    private async writeRemote(client: Redis, key: string, serialized: string, ttl: number): Promise<void> {
         try {
-            const pipeline = this.client.pipeline();
+            const pipeline = client.pipeline();
             if (ttl > 0) pipeline.set(key, serialized, "EX", ttl);
             else pipeline.set(key, serialized);
             if (this.config.maxCachedEntries > 0) pipeline.zadd(this.lruIndexKey, Date.now(), key);
@@ -490,7 +529,7 @@ export class DragonflyCacheManager {
     public async getLearnedRoute(rawIdentifier: string, namespace = ""): Promise<LearnedRoute | null> {
         if (!this.isConnected || !this.client || !this.config.enabled) return null;
         try {
-            const raw = await this.client.get(this.formatLearnedRouteKey(rawIdentifier, namespace));
+            const raw = await this.read(this.client.get(this.formatLearnedRouteKey(rawIdentifier, namespace)));
             return raw ? JSON.parse(raw) as LearnedRoute : null;
         } catch {
             return null;
@@ -504,21 +543,19 @@ export class DragonflyCacheManager {
         namespace = ""
     ): Promise<void> {
         if (!this.isConnected || !this.client || !this.config.enabled) return;
-        try {
-            await this.client.set(this.formatLearnedRouteKey(rawIdentifier, namespace), JSON.stringify(route), "EX", ttlSeconds);
-        } catch (error) {
-            this.stats.errors++;
-            console.error(`[DragonflyCache] Learned-route write failed: ${error instanceof Error ? error.message : error}`);
-        }
+        void this.client
+            .set(this.formatLearnedRouteKey(rawIdentifier, namespace), JSON.stringify(route), "EX", ttlSeconds)
+            .catch((error) => {
+                this.stats.errors++;
+                console.error(`[DragonflyCache] Learned-route write failed: ${error instanceof Error ? error.message : error}`);
+            });
     }
 
     public async delLearnedRoute(rawIdentifier: string, namespace = ""): Promise<void> {
         if (!this.isConnected || !this.client || !this.config.enabled) return;
-        try {
-            await this.client.unlink(this.formatLearnedRouteKey(rawIdentifier, namespace));
-        } catch {
+        void this.client.unlink(this.formatLearnedRouteKey(rawIdentifier, namespace)).catch(() => {
             // A stale learned route will expire naturally.
-        }
+        });
     }
 
     public async close(): Promise<void> {

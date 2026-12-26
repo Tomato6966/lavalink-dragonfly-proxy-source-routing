@@ -54,7 +54,7 @@ Configured in `config.remapping.preRequest`:
 preRequest: [
     {
         name: "cleanTracking",
-        transformerName: "cleanUrlTracking", // Strips ?si=, &utm_source=, etc.
+        transformerName: "cleanUrlTracking", // Strips utm_*, fbclid; si/pp on YouTube, si on Spotify
     },
     {
         name: "normalizeIsrc",
@@ -66,11 +66,7 @@ preRequest: [
         prefix: "spsearch:",
         rewritePrefix: "dzsearch:",          // Routes spotify searches to fast Deezer backend
     },
-    {
-        name: "youtubeUrlToTitleSearch",
-        match: "^https?://(www\\.|music\\.)?(youtube\\.com|youtu\\.be)/",
-        transformerName: "youtubeUrlToTitleSearch",
-    },
+    // Links are not rewritten: the node gets them as sent, and a failed video link falls back below.
 ]
 ```
 

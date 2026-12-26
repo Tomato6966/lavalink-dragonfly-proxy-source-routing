@@ -75,8 +75,8 @@ const OFFICIAL_EDITION_REGEX = /\b(re-?master(?:ed)?|original\s*(?:mix|version|r
 const COMPILATION_REGEX = /\b(various\s*artists?|v\/?a\b|compilation|sampler|greatest\s*hits\s*(?:of\s*)?|best\s*of\b|top\s*(?:hits|tracks)|now\s*that'?s?\s*what\s*i\s*call|hitzone|bravo\s*hits|hit\s*parade|20\s*(?:greatest|biggest)|mega\s*hits|ultra\s*hits)\b/i;
 
 /** Featuring / collaboration tags to strip for matching purposes */
-const FEAT_REGEX = /\s*[([]?\s*(?:feat\.?|ft\.?|featuring|with|prod\.?\s*by|produced\s*by|&|×|x(?=\s+[A-Z]))\s+.+$/i;
-const FEAT_STRIP_REGEX = /\s*[([]?\s*(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]?/gi;
+const FEAT_REGEX = /(?:\s*[([]\s*|\s+)(?:feat\.?|ft\.?|featuring|with|prod\.?\s*by|produced\s*by|&|×|x(?=\s+[A-Z]))\s+.+$/i;
+const FEAT_STRIP_REGEX = /(?:\s*[([]\s*|\s+)(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]?/gi;
 
 /** Common music stopwords for BM25 scoring (filtered from token significance) */
 const STOPWORDS = new Set([
@@ -275,6 +275,22 @@ interface ParsedQuery {
 /** Common query separator patterns: "artist - title", "title by artist" */
 const QUERY_SEPARATORS = /\s+[-–—]\s+|\s+by\s+/i;
 
+/**
+ * "Kids" and "cover" are also words of song titles. They ask for a cover only as "for kids", "cover of",
+ * "cover by", "cover version" or as the last word after a title.
+ */
+function songWords(query: string): string[] {
+    const words: string[] = [];
+    if (!/\bfor kids?\b/.test(query)) words.push(...(query.match(/\bkids?\b/g) ?? []));
+    if (!/\bcovers? (?:of|by|version)\b|\S\s+covers?$/.test(query)) words.push(...(query.match(/\bcovers?\b/g) ?? []));
+    return words;
+}
+
+/** Drop the first occurrence of each word, so a title may contain what the query calls it. */
+function withoutWords(text: string, words: string[]): string {
+    return words.reduce((rest, word) => rest.replace(new RegExp(`\\b${word}\\b`, "i"), " "), text);
+}
+
 function parseQuery(rawIdentifier: string): ParsedQuery {
     // Strip source prefix
     const colonIdx = rawIdentifier.indexOf(":");
@@ -284,7 +300,8 @@ function parseQuery(rawIdentifier: string): ParsedQuery {
     const full = normalize(homophoneNormalized);
 
     // Detect user intent BEFORE stripping modifiers
-    const wantsCover = COVER_REGEX.test(full) || ENSEMBLE_NOISE_REGEX.test(full);
+    const asked = withoutWords(full, songWords(full));
+    const wantsCover = COVER_REGEX.test(asked) || ENSEMBLE_NOISE_REGEX.test(asked);
     const wantsRemix = REMIX_REGEX.test(full);
     const wantsLive = LIVE_REGEX.test(full);
     const wantsAcoustic = /\b(acoustic|acoustique|akustik|ac[uú]stica|unplugged)\b/i.test(full);
@@ -292,7 +309,7 @@ function parseQuery(rawIdentifier: string): ParsedQuery {
 
     // Strip modifiers to get clean matching query
     let clean = full
-        .replace(COVER_REGEX, " ")
+        .replace(wantsCover ? COVER_REGEX : ENSEMBLE_NOISE_REGEX, " ")
         .replace(ENSEMBLE_NOISE_REGEX, " ")
         .replace(REMIX_REGEX, " ")
         .replace(LIVE_REGEX, " ")
@@ -542,7 +559,8 @@ export function optimizeSearchOrder(rawIdentifier: string, loadResult: LavalinkL
 
         // ─── Signal 5: Noise Detection (Multi-Language) ─────────────────
         const combinedMeta = `${td.track.info.title} ${td.track.info.author} ${td.normalizedAlbum}`;
-        const hasCoverTag = COVER_REGEX.test(combinedMeta) || ENSEMBLE_NOISE_REGEX.test(combinedMeta);
+        const coverMeta = query.wantsCover ? combinedMeta : withoutWords(combinedMeta, songWords(query.full));
+        const hasCoverTag = COVER_REGEX.test(coverMeta) || ENSEMBLE_NOISE_REGEX.test(coverMeta);
         const hasAcousticTag = ACOUSTIC_REGEX.test(combinedMeta);
         const hasRemixTag = REMIX_REGEX.test(combinedMeta);
         const hasLiveTag = LIVE_REGEX.test(combinedMeta);

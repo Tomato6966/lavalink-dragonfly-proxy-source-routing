@@ -220,6 +220,45 @@ describe("HTTP proxy controls and coalescing", () => {
         expect(lastUpstreamBody.track.userData.requesterId).toBe("987654");
     });
 
+    it("sends the resolved encoding without the identifier, as a player update allows only one", async () => {
+        const { handler } = createHandler();
+        let forwarded: any = null;
+        let forwardedUrl = "";
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url.includes("/v4/loadtracks")) {
+                return Response.json({
+                    loadType: "track",
+                    data: { encoded: "resolved_encoding_from_backend", info: { title: "Song", author: "Artist" } },
+                });
+            }
+            forwarded = JSON.parse(String(init?.body));
+            forwardedUrl = url;
+            // Lavalink's rule: `encoded` and `identifier` are mutually exclusive.
+            const both = forwarded.track.encoded !== undefined && forwarded.track.identifier !== undefined;
+            return Response.json({}, { status: both ? 400 : 200 });
+        }) as unknown as typeof fetch;
+
+        const response = await handler.handleRequest(request("/v4/sessions/s/players/1?noReplace=true", {
+            method: "PATCH",
+            body: JSON.stringify({
+                track: { identifier: "ytsearch:song", userData: { requesterId: "7" } },
+                position: 61000,
+                volume: 80,
+                paused: true,
+            }),
+        }));
+
+        expect(response.status).toBe(200);
+        expect(forwardedUrl).toEndWith("/v4/sessions/s/players/1?noReplace=true");
+        expect(forwarded).toEqual({
+            track: { encoded: "resolved_encoding_from_backend", userData: { requesterId: "7" } },
+            position: 61000,
+            volume: 80,
+            paused: true,
+        });
+    });
+
     it("handles batch prefetch of upcoming tracks", async () => {
         const { handler } = createHandler();
         globalThis.fetch = (async (input: RequestInfo | URL) => {

@@ -47,10 +47,11 @@ const fallbackRules: PostRequestOnFailRule[] = [
         routeToNode: "default",
         timeoutMs: Number(process.env.SPOTIFY_METADATA_TIMEOUT_MS || 1800),
     },
-    // 4. If YouTube direct link fails (e.g. 403 or signature decipher failure), retry via ytsearch title
+    // 4. If a YouTube video link fails (e.g. 403 or signature decipher failure), retry via ytsearch title.
+    //    Video links only: a playlist address has no title to search for.
     {
         name: "youtubeDirectLinkFailToSearch",
-        match: "^https?://(www\\.|music\\.)?(youtube\\.com|youtu\\.be)/",
+        match: "^https?://((www|music|m)\\.)?(youtube\\.com/(watch\\?|shorts/|embed/)|youtu\\.be/)",
         onErrors: ["*"],
         targetPrefix: "ytsearch:",
         routeToNode: "default",
@@ -116,6 +117,13 @@ export const config: LavalinkProxyConfig = {
 
         // Total timeout in milliseconds for upstream REST requests before triggering fallback cascades (default: 3500ms)
         upstreamRequestTimeoutMs: Number(process.env.UPSTREAM_REQUEST_TIMEOUT_MS || 3500),
+
+        // Timeout for calls passed through to a node: player updates, lyrics, decoding (default: 10,000ms)
+        forwardTimeoutMs: Number(process.env.FORWARD_TIMEOUT_MS || 10000),
+
+        // Everything one load may take, all fallbacks included (defaults: search 6,000ms, link 8,000ms)
+        searchBudgetMs: Number(process.env.SEARCH_BUDGET_MS || 6000),
+        linkBudgetMs: Number(process.env.LINK_BUDGET_MS || 8000),
 
         // Maximum payload size in bytes accepted from upstream before skipping caching / parsing (default: 8MB)
         maxLoadResultBytes: Number(process.env.MAX_LOAD_RESULT_BYTES || 8 * 1024 * 1024),
@@ -202,8 +210,14 @@ export const config: LavalinkProxyConfig = {
         // Key prefix used in Redis to isolate proxy data (default: "mivator:lavalink")
         keyPrefix: process.env.DRAGONFLY_KEY_PREFIX || "mivator:lavalink",
 
-        // Time-To-Live in seconds for search query results (default: 2,678,400s = 31 days)
-        searchTtlSeconds: Number(process.env.SEARCH_TTL || 2678400),
+        // Time-To-Live in seconds for search query results (default: 86,400s = 24 hours)
+        searchTtlSeconds: Number(process.env.SEARCH_TTL || 86400),
+
+        // Time-To-Live in seconds for a result from a fallback source, so a recovered source is used again (default: 10 minutes)
+        fallbackTtlSeconds: Number(process.env.FALLBACK_TTL || 600),
+
+        // Time-To-Live in seconds for playlists, albums and mixes, which change (default: 6 hours)
+        playlistTtlSeconds: Number(process.env.PLAYLIST_TTL || 21600),
 
         // Time-To-Live in seconds for resolved track metadata and decoded tokens (default: 31 days)
         trackTtlSeconds: Number(process.env.TRACK_TTL || 2678400),
@@ -216,6 +230,9 @@ export const config: LavalinkProxyConfig = {
 
         // Socket command timeout in milliseconds for Dragonfly read/write operations (default: 750ms)
         commandTimeoutMs: Number(process.env.DRAGONFLY_COMMAND_TIMEOUT_MS || 750),
+
+        // Longest a request waits for a cache read before asking the node instead (default: 200ms)
+        readTimeoutMs: Number(process.env.DRAGONFLY_READ_TIMEOUT_MS || 200),
 
         // Maximum entries stored in hot in-process L1 memory cache (default: 1,000)
         memoryMaxEntries: Number(process.env.MEMORY_CACHE_MAX_ENTRIES || 1000),
@@ -289,6 +306,9 @@ export const config: LavalinkProxyConfig = {
          */
         deezerYtmBridgeEnabled: process.env.DEEZER_YTM_BRIDGE_ENABLED !== "false",
 
+        // How far a Deezer track's length may differ and still count as the same song (default: 5,000ms)
+        bridgeDurationToleranceMs: Number(process.env.BRIDGE_DURATION_TOLERANCE_MS || 5000),
+
         /**
          * 🎭 [SOURCE MASKING / "SOURCE ILLUSION"]
          * Replaces `track.info.sourceName` to match the client's original requested source (e.g. "deezer" or "spotify"),
@@ -299,7 +319,7 @@ export const config: LavalinkProxyConfig = {
 
         // Pre-request rewrite and normalization rules applied before querying any backend
         preRequest: [
-            // Strip tracking query parameters (si, utm_*, fbclid) from URLs to prevent duplicate cache entries
+            // Strip tracking parameters (utm_*, fbclid; si/pp on YouTube, si on Spotify) to prevent duplicate cache entries
             {
                 name: "cleanTracking",
                 transformerName: "cleanUrlTracking",
@@ -326,12 +346,6 @@ export const config: LavalinkProxyConfig = {
                           rewritePrefix: "ytmsearch:",
                       },
                   ]),
-            // Convert raw YouTube URLs into accurate title-based search using official YouTube oEmbed metadata
-            {
-                name: "youtubeUrlToTitleSearch",
-                match: "^https?://(www\\.|music\\.)?(youtube\\.com|youtu\\.be)/",
-                transformerName: "youtubeUrlToTitleSearch",
-            },
         ],
 
         // Post-request fallback rules executed on failure (defined above)
